@@ -67,6 +67,20 @@ test('six-run budget preserves final replays and returns an explicitly partial v
     assert.equal(report.runs.length,6);
     assert.deepEqual(report.runs.map(run=>run.phase),['baseline-original','baseline-original','baseline-normalized','baseline-normalized','final','final']);
     assert.equal(report.final_confirmations,2);
+    assert.equal(report.reduction.candidates_tested,0);
+    assert.deepEqual(report.reduction.trace,[]);
+    assert.match(await readFile(path.join(out,'report.md'),'utf8'),/0 tested, 0 accepted/);
+  });
+});
+
+test('a capped search reports only candidates whose oracle actually ran',async()=>{
+  await fixture(async({input,oraclePath,out})=>{
+    const report=await shrinkFile(input,oraclePath,out,{maxRuns:8});
+    assert.equal(report.status,'budget_exhausted');
+    assert.equal(report.reduction.candidates_tested,1);
+    assert.equal(report.reduction.trace.length,1);
+    assert.equal(report.runs.filter(run=>run.phase==='candidate'&&run.repeat===1).length,1);
+    assert.equal(report.final_confirmations,2);
   });
 });
 

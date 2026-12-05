@@ -20,8 +20,14 @@ async function readBounded(file, maximum) {
 }
 
 function markdown(report) {
+  const search = report.reduction;
+  const searchLines = search ? [
+    `Candidate search: ${search.candidates_tested} tested, ${search.accepted_reductions} accepted.`,
+    search.reason === 'budget_exhausted' ? 'Search stopped to reserve final replays.' : 'No further deletion accepted.'
+  ] : [];
   const lines = ['# FixtureShrink result', '', `Status: **${report.status}**. Final replay verified: **${report.verified}**.`, '',
     `Oracle runs: ${report.runs.length}/${report.limits.max_runs}.`,
+    ...searchLines,
     `Original: ${report.source.bytes} bytes. Normalized: ${report.normalization.bytes} bytes.`,
     `Result: ${report.result ? `${report.result.bytes} bytes in ${report.result.path}` : 'no accepted result'}.`, '',
     `String-value reduction: ${report.reduction_options.shrink_strings ? 'enabled (Unicode code points)' : 'disabled (structure only)'}.`, '',
@@ -118,7 +124,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
       }
     }
     const reduction=await minimize(value,{
-      maxCandidates:maxRuns,preserve:oracle.preserve,shrinkStrings,
+      maxCandidates:maxRuns<8?0:maxRuns,preserve:oracle.preserve,shrinkStrings,
       test:async (candidate, metadata) => {
         // Keep two final replays available, and allow two confirmations for an accepted candidate.
         if (report.runs.length+4>maxRuns) return 'stop';
@@ -129,7 +135,9 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
         return second==='interesting'?'interesting':'unresolved';
       }
     });
-    report.reduction={candidates_tested:reduction.candidates_tested,accepted_reductions:reduction.accepted_reductions,reason:reduction.reason,trace:reduction.trace};
+    // The reducer counts its stop callback, but no oracle ran for that candidate.
+    const trace = reduction.trace.filter(candidate => candidate.verdict !== 'stop');
+    report.reduction={candidates_tested:trace.length,accepted_reductions:reduction.accepted_reductions,reason:reduction.reason,trace};
     const best=serialize(reduction.value);
     for (let repeat=0;repeat<2;repeat++) {
       if (await observe(best,'final',{repeat:repeat+1})!=='interesting') {

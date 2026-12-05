@@ -92,6 +92,19 @@ test('array preservation means the same value remains at the same canonical inde
   assert.deepEqual(result.value,{items:['first','protected']});
 });
 
+test('array deletions can shift an equivalent protected value into a pinned position', async () => {
+  const input = {items: [{id:'keep', extra:true}, {id:'drop'}, {id:'keep', extra:false}]};
+  const result = await minimize(input, {preserve:['/items/0/id'], test:retain(() => true)});
+  assert.deepEqual(result.value, {items:[{id:'keep'}]});
+  assert.deepEqual(result.trace[0], {
+    operation:'remove_array_items[0:2]', path:'/items', verdict:'interesting', accepted:true
+  });
+
+  const mixed = await minimize([{length:1}, [0]], {preserve:['/0/length'], test:retain(() => true)});
+  assert.deepEqual(mixed.value, [{length:1}]);
+  assert.equal(mixed.trace[0].operation, 'remove_array_items[1:2]');
+});
+
 test('RFC 6901 escapes, empty keys and root preservation work', async () => {
   const input={'a/b':{'~key':{value:'keep'},noise:true},'':{x:1},drop:true};
   const escaped=await minimize(input,{test:retain(()=>true),preserve:['/a~1b/~0key/value','//x']});
@@ -210,6 +223,19 @@ test('scalar values, empty objects and arrays reach a fixed point without oracle
     assert.equal(result.reason,'fixed_point');
     assert.equal(result.candidates_tested,0);
   }
+});
+
+test('a zero budget distinguishes fully protected input from inputs with legal deletions', async () => {
+  const test = () => { throw new Error('should not run'); };
+  const fixed = await minimize({items:[1, 2],text:'keep'}, {
+    maxCandidates:0, test, preserve:['/items/1','/text'], shrinkStrings:true
+  });
+  assert.equal(fixed.reason, 'fixed_point');
+  assert.equal(fixed.candidates_tested, 0);
+
+  const partial = await minimize([1, 2, 1], {maxCandidates:0, test, preserve:['/0']});
+  assert.equal(partial.reason, 'budget_exhausted');
+  assert.equal(partial.candidates_tested, 0);
 });
 
 test('invalid options and callback outcomes are rejected rather than guessed', async () => {
