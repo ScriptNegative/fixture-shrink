@@ -8,7 +8,18 @@ Large fixture, obscure bug, too much irrelevant data. FixtureShrink removes JSON
 
 A portable **Agent Skill** with an optional **zero-dependency Node.js CLI**. No service, API key, or model download is needed by the helper.
 
-**[Download the skill](https://github.com/ScriptNegative/fixture-shrink/releases/latest) · [See the recorded run](evals/results.md) · [CLI reference](skills/fixture-shrink/references/cli.md)**
+**[Downloads](https://github.com/ScriptNegative/fixture-shrink/releases/latest) · [See the recorded run](evals/results.md) · [CLI reference](skills/fixture-shrink/references/cli.md)**
+
+## Install the CLI
+
+With Node.js 18 or later, download `fixture-shrink-0.3.0.tgz` from the [release](https://github.com/ScriptNegative/fixture-shrink/releases/tag/v0.3.0) and install it:
+
+```sh
+npm install --global ./fixture-shrink-0.3.0.tgz
+fixture-shrink --version
+```
+
+From a checkout, use `npm install --global .` or run `node skills/fixture-shrink/scripts/shrink.mjs` directly. The skill ZIP contains the standalone Node helper and the agent instructions.
 
 ## Try it in 30 seconds
 
@@ -32,7 +43,7 @@ This is a planted, reproducible example — not a production incident or a perfo
 
 In the recorded local run, **34 products / 13,548 bytes became 2 products / 235 bytes** after 81 oracle invocation attempts. Both final replays produced the target signature. [Evidence and limitations](evals/results.md).
 
-## New in v0.2: reduce the text inside JSON
+## Reduce the text inside JSON
 
 Structural deletion cannot shorten one long message that contains the bug. `--shrink-strings` also removes chunks from string values, while keeping the same failure checks, protected values, and run budget.
 
@@ -82,7 +93,18 @@ The skill asks the agent to establish a precise oracle first, reduce the fixture
 
 ## Bring your own failure
 
-Create an oracle file:
+FixtureShrink calls your existing checker. An *oracle* is the checker command plus the exit code and output text that identify the specific bug. Create one, verify the input, then reduce and replay it:
+
+```sh
+fixture-shrink init --signature "REPRO: duplicate-event" --preserve /schemaVersion -- node tests/check-response.mjs '{input}'
+fixture-shrink check fixtures/failing-response.json --oracle oracle.json
+fixture-shrink reduce fixtures/failing-response.json --oracle oracle.json --out response-repro --max-runs 80
+fixture-shrink check response-repro/reduced.json --oracle oracle.json
+```
+
+`init` defaults to exit code `1` and `stderr`. Use `--exit-code` and `--stream stdout` to match your checker. `check` verifies the raw bytes twice and prints the observed exit code and output previews. Pass `--cwd` to `check` and `reduce` when the checker expects a different project directory.
+
+You can also write or edit the oracle file directly:
 
 ```json
 {

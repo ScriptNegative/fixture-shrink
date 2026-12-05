@@ -176,6 +176,61 @@ test('CLI validates flags, exits distinctly for baseline rejection, and keeps st
   });
 });
 
+test('init, check and reduce work together with a relative checker and an explicit working directory',async()=>{
+  await fixture(async({directory,input,oraclePath,program,out})=>{
+    const generated = path.join(directory,'generated oracle.json');
+    const command = (...args) => spawnSync(process.execPath,[cli,...args],{encoding:'utf8'});
+    assert.equal(command('--version').stdout.trim(),'0.3.0');
+    assert.match(command('--help').stdout,/init .*\n[\s\S]*check .*\n[\s\S]*reduce /);
+    const initArgs = ['init','--out',generated,'--signature','REPRO: collision','--preserve','/schemaVersion',
+      '--',process.execPath,path.basename(program),'{input}'];
+    const created = command(...initArgs);
+    assert.equal(created.status,0,created.stderr);
+    assert.equal(JSON.parse(created.stdout).oracle,generated);
+    const config = await readFile(generated);
+    assert.equal(command(...initArgs).status,1);
+    assert.deepEqual(await readFile(generated),config);
+    assert.deepEqual(JSON.parse(config).command,[process.execPath,path.basename(program),'{input}']);
+    const invalid = command('init','--out',path.join(directory,'bad.json'),'--signature','REPRO: collision','--',process.execPath);
+    assert.equal(invalid.status,1);
+    assert.match(invalid.stderr,/standalone \{input\}/);
+
+    const original = await readFile(input);
+    const matched = command('check',input,'--oracle',generated,'--cwd',directory);
+    assert.equal(matched.status,0,matched.stderr);
+    const checked = JSON.parse(matched.stdout);
+    assert.equal(checked.verified,true);
+    assert.equal(checked.input_bytes,original.length);
+    assert.equal(checked.oracle.cwd,directory);
+    assert.deepEqual(checked.runs.map(run=>run.verdict),['interesting','interesting']);
+
+    const reduced = command('reduce',input,'--oracle',generated,'--out',out,'--cwd',directory);
+    assert.equal(reduced.status,0,reduced.stderr);
+    const replay = command('check',path.join(out,'reduced.json'),'--oracle',generated,'--cwd',directory);
+    assert.equal(replay.status,0,replay.stderr);
+    assert.equal(JSON.parse(replay.stdout).verified,true);
+    assert.deepEqual(await readFile(input),original);
+
+    const mismatch = command('check',input,'--oracle',oraclePath,'--cwd',path.join(directory,'missing'));
+    assert.equal(mismatch.status,2,mismatch.stderr);
+    const rejected = JSON.parse(mismatch.stdout);
+    assert.equal(rejected.verified,false);
+    assert.equal(rejected.runs[0].verdict,'unresolved');
+    assert.match(rejected.runs[0].error,/Could not run oracle/);
+  });
+});
+
+test('check rejects an oracle that changes its copy of the input',async()=>{
+  await fixture(async({input,oraclePath,program})=>{
+    const original = await readFile(input);
+    await writeFile(program,`import{writeFileSync}from'node:fs';writeFileSync(process.argv[2],'{}');console.error('REPRO: collision');process.exit(1)`);
+    const checked = spawnSync(process.execPath,[cli,'check',input,'--oracle',oraclePath],{encoding:'utf8'});
+    assert.equal(checked.status,1);
+    assert.match(checked.stderr,/modified or replaced its candidate/);
+    assert.deepEqual(await readFile(input),original);
+  });
+});
+
 test('opt-in string mode reduces a real delimiter bug while structural defaults leave the message intact',async()=>{
   await fixture(async({directory,input,oraclePath,program,out,config})=>{
     const message='note:noise😀more text:trailing content';
@@ -189,7 +244,7 @@ test('opt-in string mode reduces a real delimiter bug while structural defaults 
     const report=await shrinkFile(input,oraclePath,out,{maxRuns:250,shrinkStrings:true});
     assert.equal(report.verified,true);
     assert.equal(report.status,'reduced');
-    assert.equal(report.version,'0.2.0');
+    assert.equal(report.version,'0.3.0');
     assert.deepEqual(report.reduction_options,{shrink_strings:true});
     assert.equal(JSON.parse(await readFile(path.join(out,'reduced.json'),'utf8')).message,'note::');
     assert.ok(report.reduction.trace.some(item=>item.operation.startsWith('remove_string_chunks[')&&item.accepted));
