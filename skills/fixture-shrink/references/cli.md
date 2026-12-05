@@ -51,6 +51,8 @@ Each invocation receives a fresh, exclusively created candidate file. The helper
 
 JSON pointer examples: `/schemaVersion`, `/request/method`, `/items/0/id`. Escape a literal `~` as `~0` and `/` as `~1`. Protecting a subtree preserves its whole value and can prevent substantial reduction. Array pointers refer to positions; use an oracle invariant if the requirement concerns an entity's identity after elements move.
 
+The reducer skips deletions that would break protected pointers before building a candidate. An array deletion can shift another element into a protected position if all pinned values at that position still match.
+
 ## What the helper verifies
 
 1. Run a copy of the original bytes twice and require the specified signature both times.
@@ -70,7 +72,7 @@ Matching the signature is an observation, not evidence that every failure has th
 
 The output directory contains `report.json` and `report.md` with the actual attempts. A verified run also writes `reduced.json`. An unstable final candidate or changed source may leave `candidate.json`, which is explicitly unverified. Inspect the status and final replay evidence before reusing it. Errors discovered before the output directory is created do not produce a report.
 
-The JSON report includes source and result sizes and hashes, normalized size, the working directory, oracle settings, ordered run observations, and a reduction trace. `reduction_options.shrink_strings` records the selected mode; string trace entries use `remove_string_chunks[start:end]`, with code-point indexes and the JSON pointer of the string value. Each observation records its phase, verdict, exit code, timeout and output-limit flags, duration, and bounded output previews. Previews are limited to 2048 JavaScript characters per stream; the matcher uses the complete captured output within the configured byte limit.
+The JSON report includes source and result sizes and hashes, normalized size, the working directory, oracle settings, ordered run observations, and a reduction trace. `reduction.candidates_tested` counts candidates that reached the oracle. A candidate that matches on its first attempt may use a second attempt for confirmation. `reduction_options.shrink_strings` records the selected mode. String trace entries use `remove_string_chunks[start:end]`, with code-point indexes and the JSON pointer of the string value. Each observation records its phase, verdict, exit code, timeout and output-limit flags, duration, and bounded output previews. Previews are limited to 2048 JavaScript characters per stream. The matcher uses the complete captured output within the configured byte limit.
 
 Reports and the stdout summary record absolute local paths, including the source path, working directory, and output location. Replace private machine-specific prefixes before publishing evidence; inspect command arguments, output previews, and fixtures too. The helper does not sanitize sharing copies automatically.
 

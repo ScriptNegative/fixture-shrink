@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+
 const fail = message => { throw new Error(message); };
 const own = (value, key) => Object.hasOwn(value, key);
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -5,6 +7,7 @@ const plain = value => value !== null && typeof value === 'object' && !Array.isA
 const escaped = value => value.replaceAll('~', '~0').replaceAll('/', '~1');
 const pointer = tokens => tokens.length ? `/${tokens.map(escaped).join('/')}` : '';
 const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+const arrayIndex = /^(0|[1-9][0-9]*)$/;
 
 export function validateJSON(value) {
   const ancestors = new Set();
@@ -68,7 +71,7 @@ function resolve(value, tokens, strict = false) {
   let current = value;
   for (const token of tokens) {
     if (current === null || typeof current !== 'object') return {found: false};
-    if (Array.isArray(current) && !/^(0|[1-9][0-9]*)$/.test(token)) {
+    if (Array.isArray(current) && !arrayIndex.test(token)) {
       if (strict) fail(`Noncanonical array index in preserve pointer: ${token}`);
       return {found: false};
     }
@@ -108,12 +111,71 @@ function sizes(length) {
   return result;
 }
 
-const prefix = (ancestor, tokens) => ancestor.length <= tokens.length && ancestor.every((token, index) => token === tokens[index]);
+function guardTree(guards) {
+  const root = {children: new Map()};
+  for (const {tokens, json} of guards) {
+    let node = root;
+    for (const token of tokens) {
+      if (!node.children) break;
+      if (!node.children.has(token)) node.children.set(token, {children: new Map()});
+      node = node.children.get(token);
+    }
+    if (node.children) {
+      node.json = json;
+      delete node.children;
+    }
+  }
+  return root;
+}
 
-function* transformations(root, node = root, tokens = [], shrinkStrings = false, guards = []) {
-  // A preserved node protects all descendants. Avoid enumerating a potentially
-  // large protected string (or subtree) only to reject every candidate later.
-  if (guards.some(guard => prefix(guard.tokens, tokens))) return;
+function matchesGuard(value, guard) {
+  if (!guard.children) return JSON.stringify(value) === guard.json;
+  if (value === null || typeof value !== 'object') return false;
+  for (const [key, child] of guard.children) {
+    if ((Array.isArray(value) && !arrayIndex.test(key)) || !own(value, key) || !matchesGuard(value[key], child)) return false;
+  }
+  return true;
+}
+
+function* objectDeletionSpans(keys, guards) {
+  const spans = [];
+  let start = 0;
+  for (let index = 0; index < keys.length; index++) {
+    // Removing a member also removes every protected path below it.
+    if (!guards?.has(keys[index])) continue;
+    if (start < index) spans.push([start, index]);
+    start = index + 1;
+  }
+  if (start < keys.length) spans.push([start, keys.length]);
+  if (!spans.length) return;
+  for (const size of sizes(keys.length)) {
+    for (const [first, limit] of spans) {
+      for (let index = first; index + size <= limit; index++) yield [index, index + size];
+    }
+  }
+}
+
+function* arrayDeletionSpans(array, guards) {
+  const protectedIndexes = Array.from(guards ?? [], ([key, guard]) => [Number(key), guard]);
+  protectedIndexes.sort(([left], [right]) => right - left);
+  const lastProtectedIndex = protectedIndexes[0]?.[0] ?? -1;
+  for (const size of sizes(array.length)) {
+    if (array.length - size <= lastProtectedIndex) continue;
+    let first = 0;
+    for (const [index, guard] of protectedIndexes) {
+      // Deleting at or before this position shifts the value from index + size
+      // into it. Equal protected values can survive a shift.
+      if (!matchesGuard(array[index + size], guard)) {
+        first = index + 1;
+        break;
+      }
+    }
+    for (let start = first; start + size <= array.length; start++) yield [start, start + size];
+  }
+}
+
+function* transformations(root, node, tokens, shrinkStrings, guard) {
+  if (guard && !guard.children) return;
   if (typeof node === 'string') {
     if (!shrinkStrings) return;
     const characters = Array.from(node);
@@ -134,25 +196,24 @@ function* transformations(root, node = root, tokens = [], shrinkStrings = false,
   }
   if (node === null || typeof node !== 'object') return;
   const keys = Object.keys(node);
-  for (const size of sizes(keys.length)) {
-    for (let start = 0; start + size <= keys.length; start++) {
-      const end = start + size;
-      let replacement;
-      if (Array.isArray(node)) replacement = [...node.slice(0, start), ...node.slice(end)];
-      else {
-        replacement = {};
-        for (let index = 0; index < keys.length; index++) {
-          if (index < start || index >= end) member(replacement, keys[index], node[keys[index]]);
-        }
+  const isArray = Array.isArray(node);
+  const spans = isArray ? arrayDeletionSpans(node, guard?.children) : objectDeletionSpans(keys, guard?.children);
+  for (const [start, end] of spans) {
+    let replacement;
+    if (isArray) replacement = [...node.slice(0, start), ...node.slice(end)];
+    else {
+      replacement = {};
+      for (let index = 0; index < keys.length; index++) {
+        if (index < start || index >= end) member(replacement, keys[index], node[keys[index]]);
       }
-      yield {
-        value: replacing(root, tokens, replacement),
-        operation: `${Array.isArray(node) ? 'remove_array_items' : 'remove_object_members'}[${start}:${end}]`,
-        path: pointer(tokens)
-      };
     }
+    yield {
+      value: replacing(root, tokens, replacement),
+      operation: `${isArray ? 'remove_array_items' : 'remove_object_members'}[${start}:${end}]`,
+      path: pointer(tokens)
+    };
   }
-  for (const key of keys) yield* transformations(root, node[key], [...tokens, key], shrinkStrings, guards);
+  for (const key of keys) yield* transformations(root, node[key], [...tokens, key], shrinkStrings, guard?.children.get(key));
 }
 
 export async function minimize(input, options = {}) {
@@ -162,27 +223,23 @@ export async function minimize(input, options = {}) {
   if (typeof test !== 'function') fail('test must be a callback');
   if (typeof shrinkStrings !== 'boolean') fail('shrinkStrings must be a boolean');
   if (!Number.isSafeInteger(maxCandidates) || maxCandidates < 0) fail('maxCandidates must be a non-negative safe integer');
-  const guards = validatePreserve(input, preserve);
+  const guards = guardTree(validatePreserve(input, preserve));
   let value = clone(input);
   let candidates_tested = 0;
   let accepted_reductions = 0;
   const trace = [];
-  // Cache validity assumes an oracle stable for the same serialized JSON.
-  const cache = new Map();
+  // Keep only small fingerprints for stable rejections. Accepted values cannot
+  // recur as candidates because every subsequent deletion must be smaller.
+  const rejected = new Set();
   const result = reason => ({value, candidates_tested, accepted_reductions, reason, trace});
-  if (guards.some(guard => guard.tokens.length === 0)) return result('fixed_point');
-  if (maxCandidates === 0) return result((value !== null && typeof value === 'object' && Object.keys(value).length) || (shrinkStrings && typeof value === 'string' && value.length) ? 'budget_exhausted' : 'fixed_point');
   while (true) {
     const currentBytes = bytes(value);
     let accepted = false;
     for (const candidate of transformations(value, value, [], shrinkStrings, guards)) {
       const json = JSON.stringify(candidate.value);
       if (Buffer.byteLength(json, 'utf8') >= currentBytes) continue;
-      if (guards.some(guard => {
-        const found = resolve(candidate.value, guard.tokens);
-        return !found.found || JSON.stringify(found.value) !== guard.json;
-      })) continue;
-      if (cache.has(json)) continue;
+      const fingerprint = createHash('sha256').update(json).digest('hex');
+      if (rejected.has(fingerprint)) continue;
       if (candidates_tested >= maxCandidates) return result('budget_exhausted');
       const metadata = {operation: candidate.operation, path: candidate.path};
       const verdict = await test(clone(candidate.value), {...metadata});
@@ -191,7 +248,7 @@ export async function minimize(input, options = {}) {
       const keep = verdict === 'interesting';
       trace.push({...metadata, verdict, accepted: keep});
       if (verdict === 'stop') return result('budget_exhausted');
-      if (verdict !== 'unresolved') cache.set(json, verdict);
+      if (verdict === 'uninteresting') rejected.add(fingerprint);
       if (keep) {
         value = candidate.value;
         accepted_reductions++;
