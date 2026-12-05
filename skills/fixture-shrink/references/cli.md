@@ -4,18 +4,29 @@ Use this reference when executing or adapting the bundled helper. It requires No
 
 ## Command
 
+Run `fixture-shrink` if you installed the npm archive. From an extracted skill, replace `fixture-shrink` in these examples with `node <skill-directory>/scripts/shrink.mjs`.
+
 ```text
-node <skill-directory>/scripts/shrink.mjs <input.json> --oracle <oracle.json> --out <new-directory> [--max-runs N] [--shrink-strings]
-node <skill-directory>/scripts/shrink.mjs --help
+fixture-shrink init --signature <text> [--out oracle.json] [--stream stderr|stdout] [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
+fixture-shrink check <input.json> --oracle <oracle.json> [--cwd <directory>]
+fixture-shrink reduce <input.json> --oracle <oracle.json> --out <new-directory> [--cwd <directory>] [--max-runs N] [--shrink-strings]
+fixture-shrink --help
+fixture-shrink --version
 ```
+
+`init` writes a new oracle file using the literal arguments after `--`. It defaults to exit code `1` and `stderr`. Use `--preserve` once per JSON pointer. It never replaces an existing oracle. Edit the JSON to configure invocation time and output limits.
+
+`check` runs an exact copy of the input bytes in a temporary directory. It exits `0` after two matches or `2` if a check fails or the source changes, and emits JSON evidence with bounded output previews. It supports fixtures up to 32 MiB to accommodate formatted output from `reduce`. The supplied oracle must be trusted and read-only.
+
+`reduce` can be omitted for compatibility with the earlier syntax. `--cwd` sets the checker working directory. Input, oracle, and output paths are resolved relative to the directory you launch FixtureShrink from.
 
 `--out` must name a new directory whose parent already exists. Keep it outside the source fixture and choose another name for each run. For a nested destination such as `results/repro`, create `results` first (for example, `mkdir results`), then use the new `results/repro` leaf. An existing output directory is never reused, and the original JSON is never the output target. `--max-runs` defaults to 80 and accepts integers from 6 to 10000. It counts oracle invocation attempts, including baselines, rejected candidates, and final replays. Failed process starts consume attempts too.
 
 `--shrink-strings` is a standalone flag with no value. It enables deletion of chunks inside string values as well as the default object-member and array-item deletions. Place it before or after the other flags; duplicates and forms such as `--shrink-strings true` are rejected. Without it, the v0.1 structural strategy and scalar contents are unchanged.
 
-Input must be a UTF-8 JSON file no larger than 1 MiB; the oracle configuration must be no larger than 64 KiB. A leading UTF-8 BOM is accepted. Invalid UTF-8 is rejected.
+Reduction input must be a UTF-8 JSON file no larger than 1 MiB. The oracle configuration must be no larger than 64 KiB. A leading UTF-8 BOM is accepted. Invalid UTF-8 is rejected.
 
-Run from the directory where the oracle's relative executable and arguments make sense. Paths in the command are ordinary argument strings; JSON backslashes need escaping. Use an absolute executable path when the desired program is not on `PATH`.
+Run from the directory where the oracle's relative executable and arguments make sense, or pass `--cwd`. Paths in the command are ordinary argument strings. JSON backslashes need escaping. Use an absolute executable path when the desired program is not on `PATH`.
 
 ## Oracle configuration
 

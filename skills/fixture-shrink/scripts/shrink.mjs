@@ -1,13 +1,21 @@
-import {readFile, writeFile, mkdir, unlink, stat, lstat} from 'node:fs/promises';
+#!/usr/bin/env node
+import {realpathSync} from 'node:fs';
+import {readFile, writeFile, mkdir, mkdtemp, rmdir, unlink, stat, lstat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-import {validateJSON, validatePreserve, minimize} from './reduce.mjs';
+import {validatePreserve, minimize} from './reduce.mjs';
 import {validateOracle, runOracle} from './oracle.mjs';
 
 const fail = message => { throw new Error(message); };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const serialize = value => `${JSON.stringify(value, null, 2)}\n`;
+export const version = '0.3.0';
+const maxInputBytes = 1024 * 1024;
+const maxOracleBytes = 64 * 1024;
+// Formatted results can exceed the source limit because of indentation.
+const maxCheckBytes = 32 * 1024 * 1024;
 
 async function readBounded(file, maximum) {
   const info = await stat(file);
@@ -17,6 +25,59 @@ async function readBounded(file, maximum) {
   // Invalid UTF-8 must not silently become replacement characters.
   new TextDecoder('utf-8', {fatal:true}).decode(buffer);
   return buffer;
+}
+
+const parse = buffer => JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''));
+const readOracle = async file => validateOracle(parse(await readBounded(path.resolve(file), maxOracleBytes)));
+
+async function observeCandidate(directory, input, oracle, cwd) {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const candidatePath = path.join(directory, `.fixture-shrink-${randomUUID()}.json`);
+  await writeFile(candidatePath, bytes, {flag:'wx', mode:0o600});
+  try {
+    const identity = await lstat(candidatePath);
+    const observed = await runOracle(oracle, candidatePath, {cwd});
+    let intact = false;
+    try {
+      const after = await lstat(candidatePath);
+      intact = after.isFile() && !after.isSymbolicLink() && after.nlink === 1 && after.dev === identity.dev
+        && after.ino === identity.ino && after.size === bytes.length
+        && bytes.equals(await readBounded(candidatePath, bytes.length));
+    } catch { /* Missing or replaced candidates fail the integrity check. */ }
+    const preview = text => ({preview:text.slice(0,2048), preview_truncated:text.length>2048, sha256:hash(text)});
+    return {...observed, stdout:preview(observed.stdout), stderr:preview(observed.stderr), input_unchanged:intact,
+      input_sha256:hash(bytes), input_bytes:bytes.length};
+  } finally {
+    await unlink(candidatePath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+}
+
+function requireIntact(observation) {
+  if (!observation.input_unchanged) fail('Oracle modified or replaced its candidate input; use a read-only oracle');
+}
+
+async function checkFile(inputPath, oraclePath, cwd) {
+  const input = path.resolve(inputPath);
+  const bytes = await readBounded(input, maxCheckBytes);
+  const sha256 = hash(bytes);
+  const oracle = await readOracle(oraclePath);
+  validatePreserve(parse(bytes), oracle.preserve);
+  const directory = await mkdtemp(path.join(tmpdir(), 'fixture-shrink-check-'));
+  try {
+    const runs = [];
+    for (let repeat = 1; repeat <= 2; repeat++) {
+      const observed = await observeCandidate(directory, bytes, oracle, cwd);
+      requireIntact(observed);
+      runs.push({repeat, ...observed});
+      if (observed.verdict !== 'interesting') break;
+    }
+    const sourceUnchanged = hash(await readBounded(input, maxCheckBytes)) === sha256;
+    const verified = sourceUnchanged && runs.length === 2 && runs.every(run => run.verdict === 'interesting');
+    return {status:!sourceUnchanged ? 'source_changed' : verified ? 'matched' : 'mismatch', verified,
+      input, input_bytes:bytes.length, input_sha256:sha256, oracle:{...oracle,cwd}, runs};
+  } finally {
+    await rmdir(directory).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
 }
 
 function markdown(report) {
@@ -48,12 +109,10 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
   const sourcePath = path.resolve(inputPath);
   const output = path.resolve(outputPath);
   const workingDirectory = path.resolve(cwd);
-  const source = await readBounded(sourcePath, 1048576);
+  const source = await readBounded(sourcePath, maxInputBytes);
   const originalHash = hash(source);
-  const value = JSON.parse(source.toString('utf8').replace(/^\uFEFF/, ''));
-  validateJSON(value);
-  const configBytes = await readBounded(path.resolve(oraclePath),65536);
-  const oracle = validateOracle(JSON.parse(configBytes.toString('utf8').replace(/^\uFEFF/, '')));
+  const value = parse(source);
+  const oracle = await readOracle(oraclePath);
   // Validate protected paths before executing the user's command or creating output.
   validatePreserve(value,oracle.preserve);
   const normalized = serialize(value);
@@ -64,7 +123,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
     throw error;
   }
   const report = {
-    format:1,tool:'FixtureShrink',version:'0.2.0',created_at:new Date().toISOString(),
+    format:1,tool:'FixtureShrink',version,created_at:new Date().toISOString(),
     status:'in_progress',verified:false,
     source:{path:sourcePath,sha256:originalHash,bytes:source.length},
     oracle:{...oracle,cwd:workingDirectory},limits:{max_runs:maxRuns},
@@ -75,26 +134,10 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
 
   const observe = async (bytes, phase, metadata={}) => {
     if (report.runs.length >= maxRuns) fail('Internal run budget exhausted');
-    const candidatePath = path.join(output,`.fixture-shrink-${randomUUID()}.json`);
-    await writeFile(candidatePath,bytes,{flag:'wx',mode:0o600});
-    try {
-      const identity=await lstat(candidatePath);
-      const observed = await runOracle(oracle,candidatePath,{cwd:workingDirectory});
-      let intact=false;
-      try {
-        const after=await lstat(candidatePath);
-        intact=after.isFile()&&!after.isSymbolicLink()&&after.nlink===1&&after.dev===identity.dev&&after.ino===identity.ino&&after.size===Buffer.byteLength(bytes)
-          &&hash(await readBounded(candidatePath,Math.max(1048576,Buffer.byteLength(bytes))))===hash(bytes);
-      } catch { /* Missing or replaced candidate is a failed integrity check. */ }
-      const preview = text => ({preview:text.slice(0,2048),preview_truncated:text.length>2048,sha256:hash(text)});
-      report.runs.push({index:report.runs.length+1,phase,...metadata,input_sha256:hash(bytes),input_bytes:Buffer.byteLength(bytes),
-        verdict:observed.verdict,exit_code:observed.exit_code,signal:observed.signal,timed_out:observed.timed_out,output_limited:observed.output_limited,
-        stdout:preview(observed.stdout),stderr:preview(observed.stderr),duration_ms:observed.duration_ms,error:observed.error,input_unchanged:intact});
-      if (!intact) fail('Oracle modified or replaced its candidate input; use a read-only oracle');
-      return observed.verdict;
-    } finally {
-      await unlink(candidatePath).catch(error=>{if(error.code!=='ENOENT')throw error;});
-    }
+    const observed = await observeCandidate(output, bytes, oracle, workingDirectory);
+    report.runs.push({index:report.runs.length+1, phase, ...metadata, ...observed});
+    requireIntact(observed);
+    return observed.verdict;
   };
 
   const finish = async (status, best, verified, note) => {
@@ -145,7 +188,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
       }
       report.final_confirmations++;
     }
-    if (hash(await readBounded(sourcePath,1048576))!==originalHash) {
+    if (hash(await readBounded(sourcePath,maxInputBytes))!==originalHash) {
       return await finish('source_changed',reduction.value,false,'The original input changed during this run. The tool does not edit it; inspect oracle side effects or concurrent writers.');
     }
     const status=reduction.reason==='budget_exhausted'?'budget_exhausted':reduction.accepted_reductions?'reduced':'unchanged';
@@ -159,34 +202,110 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
   }
 }
 
-if (process.argv[1] && import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href) {
-  const usage='Usage: node shrink.mjs <input.json> --oracle <oracle.json> --out <new-directory> [--max-runs N] [--shrink-strings]';
-  try {
-    const args=process.argv.slice(2);
-    if (args.length===1 && args[0]==='--help') process.stdout.write(`${usage}\n`);
-    else {
-      if (!args[0] || args[0].startsWith('--')) fail(usage);
-      const options={};
-      for (let index=1;index<args.length;index++) {
-        const flag=args[index],value=args[index+1];
-        if (flag==='--shrink-strings') {
-          if (Object.hasOwn(options,flag)) fail(usage);
-          options[flag]=true;
-          continue;
-        }
-        if (!['--oracle','--out','--max-runs'].includes(flag)||!value||value.startsWith('--')||Object.hasOwn(options,flag)) fail(usage);
-        options[flag]=value;
-        index++;
-      }
-      if (!options['--oracle']||!options['--out']) fail(usage);
-      const count=options['--max-runs'];
-      if (count!==undefined && !/^[1-9]\d*$/.test(count)) fail('max-runs must be an integer from 6 to 10000');
-      const report=await shrinkFile(args[0],options['--oracle'],options['--out'],{maxRuns:count===undefined?80:Number(count),shrinkStrings:options['--shrink-strings']===true});
-      process.stdout.write(`${JSON.stringify({status:report.status,verified:report.verified,original_bytes:report.source.bytes,normalized_bytes:report.normalization.bytes,result_bytes:report.result?.bytes??null,oracle_runs:report.runs.length,max_runs:report.limits.max_runs,output:path.resolve(options['--out'])},null,2)}\n`);
-      process.exitCode=report.verified?0:report.status==='unstable_result'?3:2;
+const usage = `Usage: fixture-shrink <command>
+
+  init --signature <text> [--out oracle.json] [--stream stderr|stdout]
+       [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
+  check <input.json> --oracle <oracle.json> [--cwd <directory>]
+  reduce <input.json> --oracle <oracle.json> --out <new-directory>
+       [--cwd <directory>] [--max-runs N] [--shrink-strings]
+
+Use init to save your checker and expected failure, check to verify a fixture twice,
+and reduce to keep verified deletions. You can omit reduce for the original syntax.
+Use --version to show the installed version.`;
+
+function flags(args, schema) {
+  const options = Object.create(null);
+  for (let index = 0; index < args.length; index++) {
+    const token = args[index];
+    const equals = token.indexOf('=');
+    const name = equals < 0 ? token : token.slice(0, equals);
+    if (!Object.hasOwn(schema, name)) fail(`Unknown option ${name}. See --help.`);
+    const kind = schema[name];
+    if (kind !== 'repeat' && Object.hasOwn(options, name)) fail(`Duplicate option ${name}.`);
+    if (kind === 'boolean') {
+      if (equals >= 0) fail(`${name} does not take a value.`);
+      options[name] = true;
+      continue;
     }
-  } catch(error) {
+    const value = equals < 0 ? args[++index] : token.slice(equals + 1);
+    if (value === undefined || (equals < 0 && value.startsWith('--')) || (kind !== 'repeat' && value === '')) fail(`${name} requires a value.`);
+    if (kind === 'repeat') (options[name] ??= []).push(value);
+    else options[name] = value;
+  }
+  return options;
+}
+
+function decimal(value, fallback, label) {
+  if (value === undefined) return fallback;
+  if (!/^[1-9]\d*$/.test(value)) fail(`${label} must be a positive decimal integer.`);
+  return Number(value);
+}
+
+const print = value => process.stdout.write(serialize(value));
+
+async function main(args) {
+  if (args.length === 1 && args[0] === '--version') {
+    process.stdout.write(`${version}\n`);
+    return 0;
+  }
+  if ((args.length === 1 && args[0] === '--help') ||
+      (args.length === 2 && ['init','check','reduce'].includes(args[0]) && args[1] === '--help')) {
+    process.stdout.write(`${usage}\n`);
+    return 0;
+  }
+  if (args[0] === 'init') {
+    const separator = args.indexOf('--');
+    if (separator < 0) fail('Place -- before the checker command. See --help.');
+    const options = flags(args.slice(1, separator), {
+      '--out':'value', '--signature':'value', '--stream':'value', '--exit-code':'value', '--preserve':'repeat'
+    });
+    if (!options['--signature']) fail('init requires --signature.');
+    const oracle = validateOracle({
+      command:args.slice(separator + 1), preserve:options['--preserve'],
+      expect:{includes:options['--signature'], stream:options['--stream'] ?? 'stderr', exit_code:decimal(options['--exit-code'], 1, '--exit-code')}
+    });
+    const output = path.resolve(options['--out'] ?? 'oracle.json');
+    await writeFile(output, serialize(oracle), {flag:'wx', mode:0o600});
+    print({status:'created', oracle:output});
+    return 0;
+  }
+
+  const checking = args[0] === 'check';
+  const [input, ...rest] = (checking || args[0] === 'reduce') ? args.slice(1) : args;
+  if (!input || input.startsWith('--')) fail(usage);
+  const common = {'--oracle':'value', '--cwd':'value'};
+  const options = flags(rest, checking ? common : {...common, '--out':'value', '--max-runs':'value', '--shrink-strings':'boolean'});
+  if (!options['--oracle']) fail('--oracle is required. See --help.');
+  const cwd = path.resolve(options['--cwd'] ?? process.cwd());
+  if (checking) {
+    const result = await checkFile(input, options['--oracle'], cwd);
+    print(result);
+    return result.verified ? 0 : 2;
+  }
+
+  if (!options['--out']) fail('reduce requires --out. See --help.');
+  const output = path.resolve(options['--out']);
+  const maxRuns = decimal(options['--max-runs'], 80, '--max-runs');
+  const report = await shrinkFile(input, options['--oracle'], output, {maxRuns, cwd, shrinkStrings:options['--shrink-strings'] === true});
+  print({status:report.status, verified:report.verified, original_bytes:report.source.bytes, normalized_bytes:report.normalization.bytes,
+    result_bytes:report.result?.bytes ?? null, oracle_runs:report.runs.length, max_runs:maxRuns, output});
+  return report.verified ? 0 : report.status === 'unstable_result' ? 3 : 2;
+}
+
+function invokedDirectly() {
+  try {
+    return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (error) {
     console.error(`FixtureShrink: ${error.message}`);
-    process.exitCode=1;
+    process.exitCode = 1;
   }
 }
