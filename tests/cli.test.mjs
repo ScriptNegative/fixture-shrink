@@ -85,6 +85,57 @@ test('a capped search reports only candidates whose oracle actually ran',async()
   });
 });
 
+test('three confirmations cover every reduction phase and leave room for final replays',async()=>{
+  await fixture(async({input,oraclePath,program,out})=>{
+    await writeFile(input,'{"schemaVersion":1,"trigger":true,"noise":42}');
+    await writeFile(program,`import {readFileSync} from 'node:fs';
+const candidate = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+if (candidate.trigger === true) {
+  console.error('REPRO: collision');
+  process.exitCode = 1;
+}`);
+    const args = ['reduce',input,'--oracle',oraclePath,'--out',out,'--confirmations','3'];
+    const tooSmall = spawnSync(process.execPath,[cli,...args,'--max-runs','8'],{encoding:'utf8'});
+    assert.equal(tooSmall.status,1);
+    assert.match(tooSmall.stderr,/at least 9/);
+    await assert.rejects(access(out));
+
+    const reduced = spawnSync(process.execPath,[cli,...args,'--max-runs','14'],{encoding:'utf8'});
+    assert.equal(reduced.status,0,reduced.stderr);
+    assert.equal(JSON.parse(reduced.stdout).required_confirmations,3);
+    const report = JSON.parse(await readFile(path.join(out,'report.json'),'utf8'));
+    assert.equal(report.limits.confirmations,3);
+    assert.equal(report.runs.length,14);
+    assert.deepEqual(JSON.parse(await readFile(path.join(out,'reduced.json'),'utf8')),{schemaVersion:1,trigger:true});
+    for (const phase of ['baseline-original','baseline-normalized','candidate','final']) {
+      assert.deepEqual(report.runs.filter(run=>run.phase===phase&&run.verdict==='interesting').map(run=>run.repeat),[1,2,3]);
+    }
+    assert.equal(report.final_confirmations,3);
+  });
+});
+
+test('check rejects a failure that disappears on the requested third run',async()=>{
+  await fixture(async({directory,input,oraclePath,program,config})=>{
+    const counter = path.join(directory,'check-count.txt');
+    await writeFile(counter,'0');
+    await writeFile(program,`import {readFileSync, writeFileSync} from 'node:fs';
+const counter = process.argv[3];
+const count = Number(readFileSync(counter, 'utf8')) + 1;
+writeFileSync(counter, String(count));
+if (count < 3) {
+  console.error('REPRO: collision');
+  process.exitCode = 1;
+}`);
+    await writeFile(oraclePath,JSON.stringify({...config,command:[...config.command,counter]}));
+    const checked = spawnSync(process.execPath,[cli,'check',input,'--oracle',oraclePath,'--confirmations','3'],{encoding:'utf8'});
+    assert.equal(checked.status,2,checked.stderr);
+    const evidence = JSON.parse(checked.stdout);
+    assert.equal(evidence.verified,false);
+    assert.equal(evidence.required_confirmations,3);
+    assert.deepEqual(evidence.runs.map(run=>run.verdict),['interesting','interesting','uninteresting']);
+  });
+});
+
 test('the original must reproduce twice and normalized JSON must reproduce independently',async()=>{
   await fixture(async({directory,input,oraclePath,program,out,config})=>{
     await writeFile(program,`import{readFileSync}from'node:fs';const s=readFileSync(process.argv[2],'utf8');if(s.includes('"style":"compact"')){console.error('REPRO: collision');process.exit(1)}`);
