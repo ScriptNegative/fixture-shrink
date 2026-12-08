@@ -70,6 +70,7 @@ In the recorded local runs, the 4,007-byte input became **2,760 bytes with struc
 - **Preserve the failure you mean.** Require both the configured exit code and a distinctive substring on stdout or stderr.
 - **Keep required values.** Pin JSON pointers such as `/schemaVersion`.
 - **Shorten payload text when useful.** Enable `--shrink-strings`; string values stay unchanged by default.
+- **Save compact JSON.** Pass `--compact` to verify and save single-line fixtures with a trailing newline.
 - **Bound repeated work.** Limit oracle invocation attempts, per-run time, and captured output.
 - **Review the evidence.** Baselines, accepted reductions, and final replays are recorded locally.
 

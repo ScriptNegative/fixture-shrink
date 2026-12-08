@@ -10,7 +10,7 @@ import {validateOracle, runOracle} from './oracle.mjs';
 
 const fail = message => { throw new Error(message); };
 const hash = value => createHash('sha256').update(value).digest('hex');
-const serialize = value => `${JSON.stringify(value, null, 2)}\n`;
+const serialize = (value, spaces = 2) => `${JSON.stringify(value, null, spaces)}\n`;
 export const version = '0.3.0';
 const maxInputBytes = 1024 * 1024;
 const maxOracleBytes = 64 * 1024;
@@ -91,6 +91,7 @@ function markdown(report) {
     ...searchLines,
     `Original: ${report.source.bytes} bytes. Normalized: ${report.normalization.bytes} bytes.`,
     `Result: ${report.result ? `${report.result.bytes} bytes in ${report.result.path}` : 'no accepted result'}.`, '',
+    `Output format: **${report.normalization.output_format}**.`, '',
     `String-value reduction: ${report.reduction_options.shrink_strings ? 'enabled (Unicode code points)' : 'disabled (structure only)'}.`, '',
     'The matcher identifies an observed failure signature; it does not establish the same root cause or a global minimum.', '',
     '## Replay command', '', 'Arguments (no shell):', '', '```json', JSON.stringify(report.oracle.command), '```', '',
@@ -103,9 +104,10 @@ function markdown(report) {
   return `${lines.join('\n')}\n`;
 }
 
-export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80, cwd=process.cwd(), shrinkStrings=false}={}) {
+export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80, cwd=process.cwd(), shrinkStrings=false, compact=false}={}) {
   if (!Number.isSafeInteger(maxRuns) || maxRuns < 6 || maxRuns > 10000) fail('max-runs must be an integer from 6 to 10000');
   if (typeof shrinkStrings !== 'boolean') fail('shrinkStrings must be a boolean');
+  if (typeof compact !== 'boolean') fail('compact must be a boolean');
   const sourcePath = path.resolve(inputPath);
   const output = path.resolve(outputPath);
   const workingDirectory = path.resolve(cwd);
@@ -115,7 +117,8 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
   const oracle = await readOracle(oraclePath);
   // Validate protected paths before executing the user's command or creating output.
   validatePreserve(value,oracle.preserve);
-  const normalized = serialize(value);
+  const serializeFixture = value => serialize(value, compact ? 0 : 2);
+  const normalized = serializeFixture(value);
   try {
     await mkdir(output,{mode:0o700}); // Intentionally refuses to reuse an existing directory.
   } catch(error) {
@@ -128,7 +131,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
     source:{path:sourcePath,sha256:originalHash,bytes:source.length},
     oracle:{...oracle,cwd:workingDirectory},limits:{max_runs:maxRuns},
     reduction_options:{shrink_strings:shrinkStrings},
-    normalization:{json_parse_stringify:true,bytes:Buffer.byteLength(normalized),sha256:hash(normalized),note:'Whitespace, number spelling, object-key ordering, and duplicate-key representation are normalized by JavaScript JSON parsing/serialization.'},
+    normalization:{json_parse_stringify:true,output_format:compact?'compact':'pretty',bytes:Buffer.byteLength(normalized),sha256:hash(normalized),note:'Whitespace, number spelling, object-key ordering, and duplicate-key representation are normalized by JavaScript JSON parsing/serialization.'},
     runs:[],reduction:null,result:null,final_confirmations:0
   };
 
@@ -140,12 +143,11 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
     return observed.verdict;
   };
 
-  const finish = async (status, best, verified, note) => {
+  const finish = async (status, bytes, verified, note) => {
     report.status=status;
     report.verified=verified;
     if (note) report.note=note;
-    if (best!==undefined) {
-      const bytes=serialize(best);
+    if (bytes!==undefined) {
       const filename=verified?'reduced.json':'candidate.json';
       await writeFile(path.join(output,filename),bytes,{flag:'wx',mode:0o600});
       report.result={path:filename,sha256:hash(bytes),bytes:Buffer.byteLength(bytes)};
@@ -163,7 +165,8 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
     }
     for (let repeat=0;repeat<2;repeat++) {
       if (await observe(normalized,'baseline-normalized',{repeat:repeat+1})!=='interesting') {
-        return await finish('normalization_rejected',undefined,false,'The normalized JSON did not preserve the required signature. This reducer works on JSON structure, not byte-sensitive inputs.');
+        const hint = compact ? '' : ' Try --compact if the checker expects JSON without indentation.';
+        return await finish('normalization_rejected',undefined,false,`The normalized JSON did not preserve the required signature.${hint}`);
       }
     }
     const reduction=await minimize(value,{
@@ -171,7 +174,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
       test:async (candidate, metadata) => {
         // Keep two final replays available, and allow two confirmations for an accepted candidate.
         if (report.runs.length+4>maxRuns) return 'stop';
-        const bytes=serialize(candidate);
+        const bytes=serializeFixture(candidate);
         const first=await observe(bytes,'candidate',{...metadata,repeat:1});
         if (first!=='interesting') return first;
         const second=await observe(bytes,'candidate',{...metadata,repeat:2});
@@ -181,18 +184,18 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
     // The reducer counts its stop callback, but no oracle ran for that candidate.
     const trace = reduction.trace.filter(candidate => candidate.verdict !== 'stop');
     report.reduction={candidates_tested:trace.length,accepted_reductions:reduction.accepted_reductions,reason:reduction.reason,trace};
-    const best=serialize(reduction.value);
+    const best=serializeFixture(reduction.value);
     for (let repeat=0;repeat<2;repeat++) {
       if (await observe(best,'final',{repeat:repeat+1})!=='interesting') {
-        return await finish('unstable_result',reduction.value,false,'Final replay did not preserve the matcher twice. The candidate is unverified; investigate flakiness or stateful side effects.');
+        return await finish('unstable_result',best,false,'Final replay did not preserve the matcher twice. The candidate is unverified; investigate flakiness or stateful side effects.');
       }
       report.final_confirmations++;
     }
     if (hash(await readBounded(sourcePath,maxInputBytes))!==originalHash) {
-      return await finish('source_changed',reduction.value,false,'The original input changed during this run. The tool does not edit it; inspect oracle side effects or concurrent writers.');
+      return await finish('source_changed',best,false,'The original input changed during this run. The tool does not edit it; inspect oracle side effects or concurrent writers.');
     }
     const status=reduction.reason==='budget_exhausted'?'budget_exhausted':reduction.accepted_reductions?'reduced':'unchanged';
-    return await finish(status,reduction.value,true);
+    return await finish(status,best,true);
   } catch (error) {
     // Preserve observed evidence on an operational failure without labeling a fixture verified.
     if (report.status==='in_progress') {
@@ -208,7 +211,7 @@ const usage = `Usage: fixture-shrink <command>
        [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
   check <input.json> --oracle <oracle.json> [--cwd <directory>]
   reduce <input.json> --oracle <oracle.json> --out <new-directory>
-       [--cwd <directory>] [--max-runs N] [--shrink-strings]
+       [--cwd <directory>] [--max-runs N] [--shrink-strings] [--compact]
 
 Use init to save your checker and expected failure, check to verify a fixture twice,
 and reduce to keep verified deletions. You can omit reduce for the original syntax.
@@ -275,7 +278,7 @@ async function main(args) {
   const [input, ...rest] = (checking || args[0] === 'reduce') ? args.slice(1) : args;
   if (!input || input.startsWith('--')) fail(usage);
   const common = {'--oracle':'value', '--cwd':'value'};
-  const options = flags(rest, checking ? common : {...common, '--out':'value', '--max-runs':'value', '--shrink-strings':'boolean'});
+  const options = flags(rest, checking ? common : {...common, '--out':'value', '--max-runs':'value', '--shrink-strings':'boolean', '--compact':'boolean'});
   if (!options['--oracle']) fail('--oracle is required. See --help.');
   const cwd = path.resolve(options['--cwd'] ?? process.cwd());
   if (checking) {
@@ -287,9 +290,12 @@ async function main(args) {
   if (!options['--out']) fail('reduce requires --out. See --help.');
   const output = path.resolve(options['--out']);
   const maxRuns = decimal(options['--max-runs'], 80, '--max-runs');
-  const report = await shrinkFile(input, options['--oracle'], output, {maxRuns, cwd, shrinkStrings:options['--shrink-strings'] === true});
+  const report = await shrinkFile(input, options['--oracle'], output, {
+    maxRuns, cwd, shrinkStrings:options['--shrink-strings'] === true, compact:options['--compact'] === true
+  });
   print({status:report.status, verified:report.verified, original_bytes:report.source.bytes, normalized_bytes:report.normalization.bytes,
-    result_bytes:report.result?.bytes ?? null, oracle_runs:report.runs.length, max_runs:maxRuns, output});
+    result_bytes:report.result?.bytes ?? null, oracle_runs:report.runs.length, max_runs:maxRuns,
+    output_format:report.normalization.output_format, output});
   return report.verified ? 0 : report.status === 'unstable_result' ? 3 : 2;
 }
 

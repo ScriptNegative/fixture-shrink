@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {mkdtemp,writeFile,readFile,readdir,rm,access} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -99,6 +100,37 @@ test('the original must reproduce twice and normalized JSON must reproduce indep
     assert.equal(mismatch.status,'baseline_rejected');
     assert.equal(mismatch.runs.length,1);
     assert.equal(mismatch.result,null);
+  });
+});
+
+test('compact mode verifies and saves the same unindented fixture bytes',async()=>{
+  await fixture(async({input,oraclePath,program,out})=>{
+    await writeFile(program,`import {readFileSync} from 'node:fs';
+const bytes = readFileSync(process.argv[2], 'utf8');
+if (bytes.includes('"style":"compact"')) {
+  console.error('REPRO: collision');
+  process.exitCode = 1;
+}`);
+    const original = '{"schemaVersion":1,"style":"compact","metadata":"irrelevant"}';
+    await writeFile(input,original);
+    const result = spawnSync(process.execPath,[cli,'reduce',input,'--oracle',oraclePath,'--out',out,'--compact'],{encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(JSON.parse(result.stdout).output_format,'compact');
+
+    const output = path.join(out,'reduced.json');
+    const reduced = await readFile(output,'utf8');
+    assert.equal(reduced,'{"schemaVersion":1,"style":"compact"}\n');
+    const digest = createHash('sha256').update(reduced).digest('hex');
+    const report = JSON.parse(await readFile(path.join(out,'report.json'),'utf8'));
+    assert.equal(report.normalization.output_format,'compact');
+    assert.equal(report.result.sha256,digest);
+    const final = report.runs.filter(run=>run.phase==='final');
+    assert.deepEqual(final.map(run=>run.input_sha256),[digest,digest]);
+    assert.deepEqual(final.map(run=>run.verdict),['interesting','interesting']);
+    const checked = spawnSync(process.execPath,[cli,'check',output,'--oracle',oraclePath],{encoding:'utf8'});
+    assert.equal(checked.status,0,checked.stderr);
+    assert.equal(JSON.parse(checked.stdout).verified,true);
+    assert.equal(await readFile(input,'utf8'),original);
   });
 });
 
