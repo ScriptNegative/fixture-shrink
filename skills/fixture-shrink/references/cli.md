@@ -8,15 +8,15 @@ Run `fixture-shrink` if you installed the npm archive. From an extracted skill, 
 
 ```text
 fixture-shrink init --signature <text> [--out oracle.json] [--stream stderr|stdout] [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
-fixture-shrink check <input.json> --oracle <oracle.json> [--cwd <directory>]
-fixture-shrink reduce <input.json> --oracle <oracle.json> --out <new-directory> [--cwd <directory>] [--max-runs N] [--shrink-strings] [--compact]
+fixture-shrink check <input.json> --oracle <oracle.json> [--cwd <directory>] [--confirmations N]
+fixture-shrink reduce <input.json> --oracle <oracle.json> --out <new-directory> [--cwd <directory>] [--max-runs N] [--confirmations N] [--shrink-strings] [--compact]
 fixture-shrink --help
 fixture-shrink --version
 ```
 
 `init` writes a new oracle file using the literal arguments after `--`. It defaults to exit code `1` and `stderr`. Use `--preserve` once per JSON pointer. It never replaces an existing oracle. Edit the JSON to configure invocation time and output limits.
 
-`check` runs an exact copy of the input bytes in a temporary directory. It exits `0` after two matches or `2` if a check fails or the source changes, and emits JSON evidence with bounded output previews. It supports fixtures up to 32 MiB to accommodate formatted output from `reduce`. The supplied oracle must be trusted and read-only.
+`check` runs an exact copy of the input bytes in a temporary directory. It exits `0` after all required matches or `2` if a check fails or the source changes, and emits JSON evidence with bounded output previews. It supports fixtures up to 32 MiB to accommodate formatted output from `reduce`. The supplied oracle must be trusted and read-only.
 
 `reduce` can be omitted for compatibility with the earlier syntax. `--cwd` sets the checker working directory. Input, oracle, and output paths are resolved relative to the directory you launch FixtureShrink from.
 
@@ -24,7 +24,9 @@ fixture-shrink --version
 
 `--shrink-strings` is a standalone flag with no value. It enables deletion of chunks inside string values as well as the default object-member and array-item deletions. Place it before or after the other flags; duplicates and forms such as `--shrink-strings true` are rejected. Without it, the v0.1 structural strategy and scalar contents are unchanged.
 
-`--compact` writes candidate and result fixtures as single-line JSON followed by a newline. The normalized baseline and both final replays use that same format. The default uses two-space indentation. `report.json` and `report.md` keep their readable formatting.
+`--compact` writes candidate and result fixtures as single-line JSON followed by a newline. The normalized baseline and final replays use that same format. The default uses two-space indentation. `report.json` and `report.md` keep their readable formatting.
+
+`--confirmations N` requires 2–10 consecutive matches per check and defaults to 2. A mismatch stops that check as soon as it occurs. For `reduce`, the run cap must cover `3 × N` for the two baselines and the final check. The tool starts another candidate only when it can afford up to `N` attempts for that candidate and still reserve `N` for the final check.
 
 Reduction input must be a UTF-8 JSON file no larger than 1 MiB. The oracle configuration must be no larger than 64 KiB. A leading UTF-8 BOM is accepted. Invalid UTF-8 is rejected.
 
@@ -68,10 +70,10 @@ The reducer skips deletions that would break protected pointers before building 
 
 ## What the helper verifies
 
-1. Run a copy of the original bytes twice and require the specified signature both times.
-2. Parse and serialize JSON; run that normalized input twice. Stop if formatting or duplicate-key normalization changes the observed failure.
-3. Try removing object members and chunks of arrays. If string mode is enabled, also try removing chunks of Unicode code points from string values. Keep a smaller candidate only after two matching executions. Keep protected values unchanged.
-4. Replay the final selected candidate twice before writing `reduced.json`.
+1. Run a copy of the original bytes and require the signature for every confirmation.
+2. Parse and serialize JSON, then check the normalized input. Stop if formatting or duplicate-key normalization changes the observed failure.
+3. Try removing object members and chunks of arrays. If string mode is enabled, also try removing chunks of Unicode code points from string values. Keep a smaller candidate after it matches on every confirmation. Keep protected values unchanged.
+4. Replay the final selected candidate for the required number of confirmations before writing `reduced.json`.
 
 String values stay unchanged unless `--shrink-strings` is set. String mode deletes code points without splitting a valid UTF-16 surrogate pair. It does not normalize Unicode or guarantee grapheme-cluster boundaries: a combining mark or part of a joined emoji can be removed independently. String-valued roots are supported. Object keys, numbers, booleans, null values, and JSON types are never rewritten. Protected strings and protected subtrees retain their exact original values and are skipped before string-candidate enumeration.
 
@@ -85,7 +87,7 @@ Matching the signature is an observation, not evidence that every failure has th
 
 The output directory contains `report.json` and `report.md` with the actual attempts. A verified run also writes `reduced.json`. An unstable final candidate or changed source may leave `candidate.json`, which is explicitly unverified. Inspect the status and final replay evidence before reusing it. Errors discovered before the output directory is created do not produce a report.
 
-The JSON report includes source and result sizes and hashes, normalized size, the working directory, oracle settings, ordered run observations, and a reduction trace. `normalization.output_format` records `pretty` or `compact`. `reduction.candidates_tested` counts candidates that reached the oracle. A candidate that matches on its first attempt may use a second attempt for confirmation. `reduction_options.shrink_strings` records the selected mode. String trace entries use `remove_string_chunks[start:end]`, with code-point indexes and the JSON pointer of the string value. Each observation records its phase, verdict, exit code, timeout and output-limit flags, duration, and bounded output previews. Previews are limited to 2048 JavaScript characters per stream. The matcher uses the complete captured output within the configured byte limit.
+The JSON report includes source and result sizes and hashes, normalized size, the working directory, oracle settings, ordered run observations, and a reduction trace. `normalization.output_format` records `pretty` or `compact`. `limits.confirmations` records the required matches per check, shown as `required_confirmations` by the CLI. `reduction.candidates_tested` counts candidates that reached the oracle. `reduction_options.shrink_strings` records the selected mode. String trace entries use `remove_string_chunks[start:end]`, with code-point indexes and the JSON pointer of the string value. Each observation records its phase, verdict, exit code, timeout and output-limit flags, duration, and bounded output previews. Previews are limited to 2048 JavaScript characters per stream. The matcher uses the complete captured output within the configured byte limit.
 
 Reports and the stdout summary record absolute local paths, including the source path, working directory, and output location. Replace private machine-specific prefixes before publishing evidence; inspect command arguments, output previews, and fixtures too. The helper does not sanitize sharing copies automatically.
 
@@ -93,15 +95,15 @@ Reports and the stdout summary record absolute local paths, including the source
 
 `reduce.mjs` exports `minimize(input, {test, maxCandidates, preserve, shrinkStrings: false})`. Its asynchronous `test(candidate, metadata)` returns `interesting`, `uninteresting`, `unresolved`, or `stop`. `maxCandidates` counts callback invocations rather than process runs; the CLI separately enforces the complete process budget. Inputs and callback candidates do not alias the reducer's internal accepted state.
 
-`shrink.mjs` exports `shrinkFile(inputPath, oraclePath, outputPath, {maxRuns: 80, cwd: process.cwd(), shrinkStrings: false, compact: false})`. `shrinkStrings` and `compact` accept boolean values. Both fixture formats run the baseline, candidate confirmation, final replay, source preservation, and output-integrity checks.
+`shrink.mjs` exports `shrinkFile(inputPath, oraclePath, outputPath, {maxRuns: 80, cwd: process.cwd(), shrinkStrings: false, compact: false, confirmations: 2})`. `shrinkStrings` and `compact` accept boolean values. Both fixture formats run the baseline, candidate confirmation, final replay, source preservation, and output-integrity checks.
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | Final replays matched. Reduction may be partial when status is `budget_exhausted`. |
 | `1` | Invalid arguments, configuration, file access, or another operational error. |
 | `2` | Original or normalized baseline did not reproduce consistently, or the source changed during the run; no verified reduced fixture. |
-| `3` | Final replays did not both match; no verified reduced fixture. |
+| `3` | A final replay failed to match, so the resulting candidate remains unverified. |
 
-At the minimum budget of six runs, four baseline checks and two final checks leave no runs for candidate search. Raising the budget permits more attempts; it does not guarantee a smaller result. If a run is interrupted, treat unfinished artifacts as incomplete and start with a new output directory.
+With the default two confirmations, a budget of six runs covers the four baselines and two final replays. Budget at least eight runs to try a candidate. If a run is interrupted, treat unfinished artifacts as incomplete and start with a new output directory.
 
 The reducer does not make network requests itself. Your oracle is an arbitrary program: it can access files, network, services, and credentials available to that process. Review it first, keep it read-only when possible, and use disposable resources when a test inherently mutates state. A timeout is a limit on the invocation, not a system-wide isolation guarantee.

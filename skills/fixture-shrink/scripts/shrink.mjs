@@ -12,6 +12,7 @@ const fail = message => { throw new Error(message); };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const serialize = (value, spaces = 2) => `${JSON.stringify(value, null, spaces)}\n`;
 export const version = '0.3.0';
+const defaultConfirmations = 2;
 const maxInputBytes = 1024 * 1024;
 const maxOracleBytes = 64 * 1024;
 // Formatted results can exceed the source limit because of indentation.
@@ -56,7 +57,14 @@ function requireIntact(observation) {
   if (!observation.input_unchanged) fail('Oracle modified or replaced its candidate input; use a read-only oracle');
 }
 
-async function checkFile(inputPath, oraclePath, cwd) {
+function validateConfirmations(confirmations) {
+  if (!Number.isSafeInteger(confirmations) || confirmations < 2 || confirmations > 10) {
+    fail('confirmations must be an integer from 2 to 10');
+  }
+}
+
+async function checkFile(inputPath, oraclePath, cwd, confirmations) {
+  validateConfirmations(confirmations);
   const input = path.resolve(inputPath);
   const bytes = await readBounded(input, maxCheckBytes);
   const sha256 = hash(bytes);
@@ -65,16 +73,16 @@ async function checkFile(inputPath, oraclePath, cwd) {
   const directory = await mkdtemp(path.join(tmpdir(), 'fixture-shrink-check-'));
   try {
     const runs = [];
-    for (let repeat = 1; repeat <= 2; repeat++) {
+    for (let repeat = 1; repeat <= confirmations; repeat++) {
       const observed = await observeCandidate(directory, bytes, oracle, cwd);
       requireIntact(observed);
       runs.push({repeat, ...observed});
       if (observed.verdict !== 'interesting') break;
     }
     const sourceUnchanged = hash(await readBounded(input, maxCheckBytes)) === sha256;
-    const verified = sourceUnchanged && runs.length === 2 && runs.every(run => run.verdict === 'interesting');
+    const verified = sourceUnchanged && runs.length === confirmations && runs.every(run => run.verdict === 'interesting');
     return {status:!sourceUnchanged ? 'source_changed' : verified ? 'matched' : 'mismatch', verified,
-      input, input_bytes:bytes.length, input_sha256:sha256, oracle:{...oracle,cwd}, runs};
+      input, input_bytes:bytes.length, input_sha256:sha256, oracle:{...oracle,cwd}, required_confirmations:confirmations, runs};
   } finally {
     await rmdir(directory).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
@@ -88,6 +96,7 @@ function markdown(report) {
   ] : [];
   const lines = ['# FixtureShrink result', '', `Status: **${report.status}**. Final replay verified: **${report.verified}**.`, '',
     `Oracle runs: ${report.runs.length}/${report.limits.max_runs}.`,
+    `Matches required per check: ${report.limits.confirmations}.`,
     ...searchLines,
     `Original: ${report.source.bytes} bytes. Normalized: ${report.normalization.bytes} bytes.`,
     `Result: ${report.result ? `${report.result.bytes} bytes in ${report.result.path}` : 'no accepted result'}.`, '',
@@ -104,8 +113,13 @@ function markdown(report) {
   return `${lines.join('\n')}\n`;
 }
 
-export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80, cwd=process.cwd(), shrinkStrings=false, compact=false}={}) {
+export async function shrinkFile(inputPath, oraclePath, outputPath, {
+  maxRuns=80, cwd=process.cwd(), shrinkStrings=false, compact=false, confirmations=defaultConfirmations
+}={}) {
   if (!Number.isSafeInteger(maxRuns) || maxRuns < 6 || maxRuns > 10000) fail('max-runs must be an integer from 6 to 10000');
+  validateConfirmations(confirmations);
+  const baselineAndFinalRuns = 3 * confirmations;
+  if (maxRuns < baselineAndFinalRuns) fail(`max-runs must be at least ${baselineAndFinalRuns} for ${confirmations} confirmations`);
   if (typeof shrinkStrings !== 'boolean') fail('shrinkStrings must be a boolean');
   if (typeof compact !== 'boolean') fail('compact must be a boolean');
   const sourcePath = path.resolve(inputPath);
@@ -129,7 +143,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
     format:1,tool:'FixtureShrink',version,created_at:new Date().toISOString(),
     status:'in_progress',verified:false,
     source:{path:sourcePath,sha256:originalHash,bytes:source.length},
-    oracle:{...oracle,cwd:workingDirectory},limits:{max_runs:maxRuns},
+    oracle:{...oracle,cwd:workingDirectory},limits:{max_runs:maxRuns,confirmations},
     reduction_options:{shrink_strings:shrinkStrings},
     normalization:{json_parse_stringify:true,output_format:compact?'compact':'pretty',bytes:Buffer.byteLength(normalized),sha256:hash(normalized),note:'Whitespace, number spelling, object-key ordering, and duplicate-key representation are normalized by JavaScript JSON parsing/serialization.'},
     runs:[],reduction:null,result:null,final_confirmations:0
@@ -158,36 +172,37 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {maxRuns=80,
   };
 
   try {
-    for (let repeat=0;repeat<2;repeat++) {
-      if (await observe(source,'baseline-original',{repeat:repeat+1})!=='interesting') {
-        return await finish('baseline_rejected',undefined,false,'The original input did not match on both baseline runs. Check the command and use a specific, repeatable failure signature.');
+    for (let repeat = 1; repeat <= confirmations; repeat++) {
+      if (await observe(source,'baseline-original',{repeat})!=='interesting') {
+        return await finish('baseline_rejected',undefined,false,`The original input must match in all ${confirmations} baseline runs. Check the command and use a specific, repeatable failure signature.`);
       }
     }
-    for (let repeat=0;repeat<2;repeat++) {
-      if (await observe(normalized,'baseline-normalized',{repeat:repeat+1})!=='interesting') {
+    for (let repeat = 1; repeat <= confirmations; repeat++) {
+      if (await observe(normalized,'baseline-normalized',{repeat})!=='interesting') {
         const hint = compact ? '' : ' Try --compact if the checker expects JSON without indentation.';
         return await finish('normalization_rejected',undefined,false,`The normalized JSON did not preserve the required signature.${hint}`);
       }
     }
     const reduction=await minimize(value,{
-      maxCandidates:maxRuns<8?0:maxRuns,preserve:oracle.preserve,shrinkStrings,
+      maxCandidates:maxRuns<baselineAndFinalRuns+confirmations?0:maxRuns,preserve:oracle.preserve,shrinkStrings,
       test:async (candidate, metadata) => {
-        // Keep two final replays available, and allow two confirmations for an accepted candidate.
-        if (report.runs.length+4>maxRuns) return 'stop';
+        // Reserve a full set of final replays and enough runs to confirm this candidate.
+        if (report.runs.length + 2 * confirmations > maxRuns) return 'stop';
         const bytes=serializeFixture(candidate);
-        const first=await observe(bytes,'candidate',{...metadata,repeat:1});
-        if (first!=='interesting') return first;
-        const second=await observe(bytes,'candidate',{...metadata,repeat:2});
-        return second==='interesting'?'interesting':'unresolved';
+        for (let repeat = 1; repeat <= confirmations; repeat++) {
+          const verdict = await observe(bytes,'candidate',{...metadata,repeat});
+          if (verdict !== 'interesting') return repeat === 1 ? verdict : 'unresolved';
+        }
+        return 'interesting';
       }
     });
     // The reducer counts its stop callback, but no oracle ran for that candidate.
     const trace = reduction.trace.filter(candidate => candidate.verdict !== 'stop');
     report.reduction={candidates_tested:trace.length,accepted_reductions:reduction.accepted_reductions,reason:reduction.reason,trace};
     const best=serializeFixture(reduction.value);
-    for (let repeat=0;repeat<2;repeat++) {
-      if (await observe(best,'final',{repeat:repeat+1})!=='interesting') {
-        return await finish('unstable_result',best,false,'Final replay did not preserve the matcher twice. The candidate is unverified; investigate flakiness or stateful side effects.');
+    for (let repeat = 1; repeat <= confirmations; repeat++) {
+      if (await observe(best,'final',{repeat})!=='interesting') {
+        return await finish('unstable_result',best,false,`The final candidate did not pass all ${confirmations} replays. Investigate flakiness or stateful side effects.`);
       }
       report.final_confirmations++;
     }
@@ -209,12 +224,13 @@ const usage = `Usage: fixture-shrink <command>
 
   init --signature <text> [--out oracle.json] [--stream stderr|stdout]
        [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
-  check <input.json> --oracle <oracle.json> [--cwd <directory>]
+  check <input.json> --oracle <oracle.json> [--cwd <directory>] [--confirmations N]
   reduce <input.json> --oracle <oracle.json> --out <new-directory>
-       [--cwd <directory>] [--max-runs N] [--shrink-strings] [--compact]
+       [--cwd <directory>] [--max-runs N] [--confirmations N] [--shrink-strings] [--compact]
 
-Use init to save your checker and expected failure, check to verify a fixture twice,
-and reduce to keep verified deletions. You can omit reduce for the original syntax.
+Use init to save your checker and expected failure, check to verify a fixture,
+and reduce to keep verified deletions. Confirmations default to 2 (range: 2–10).
+You can omit reduce for the original syntax.
 Use --version to show the installed version.`;
 
 function flags(args, schema) {
@@ -277,12 +293,13 @@ async function main(args) {
   const checking = args[0] === 'check';
   const [input, ...rest] = (checking || args[0] === 'reduce') ? args.slice(1) : args;
   if (!input || input.startsWith('--')) fail(usage);
-  const common = {'--oracle':'value', '--cwd':'value'};
+  const common = {'--oracle':'value', '--cwd':'value', '--confirmations':'value'};
   const options = flags(rest, checking ? common : {...common, '--out':'value', '--max-runs':'value', '--shrink-strings':'boolean', '--compact':'boolean'});
   if (!options['--oracle']) fail('--oracle is required. See --help.');
   const cwd = path.resolve(options['--cwd'] ?? process.cwd());
+  const confirmations = decimal(options['--confirmations'], defaultConfirmations, '--confirmations');
   if (checking) {
-    const result = await checkFile(input, options['--oracle'], cwd);
+    const result = await checkFile(input, options['--oracle'], cwd, confirmations);
     print(result);
     return result.verified ? 0 : 2;
   }
@@ -291,11 +308,11 @@ async function main(args) {
   const output = path.resolve(options['--out']);
   const maxRuns = decimal(options['--max-runs'], 80, '--max-runs');
   const report = await shrinkFile(input, options['--oracle'], output, {
-    maxRuns, cwd, shrinkStrings:options['--shrink-strings'] === true, compact:options['--compact'] === true
+    maxRuns, cwd, confirmations, shrinkStrings:options['--shrink-strings'] === true, compact:options['--compact'] === true
   });
   print({status:report.status, verified:report.verified, original_bytes:report.source.bytes, normalized_bytes:report.normalization.bytes,
     result_bytes:report.result?.bytes ?? null, oracle_runs:report.runs.length, max_runs:maxRuns,
-    output_format:report.normalization.output_format, output});
+    required_confirmations:report.limits.confirmations, output_format:report.normalization.output_format, output});
   return report.verified ? 0 : report.status === 'unstable_result' ? 3 : 2;
 }
 

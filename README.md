@@ -103,7 +103,14 @@ fixture-shrink reduce fixtures/failing-response.json --oracle oracle.json --out 
 fixture-shrink check response-repro/reduced.json --oracle oracle.json
 ```
 
-`init` defaults to exit code `1` and `stderr`. Use `--exit-code` and `--stream stdout` to match your checker. `check` verifies the raw bytes twice and prints the observed exit code and output previews. Pass `--cwd` to `check` and `reduce` when the checker expects a different project directory.
+`init` defaults to exit code `1` and `stderr`. Use `--exit-code` and `--stream stdout` to match your checker. `check` verifies the raw bytes twice by default and prints the observed exit code and output previews. Pass `--cwd` to `check` and `reduce` when the checker expects a different project directory.
+
+For an intermittent failure, require three consecutive matches with `--confirmations 3`. From a source checkout, try this with the catalog example:
+
+```sh
+node skills/fixture-shrink/scripts/shrink.mjs reduce examples/catalog/input.json --oracle examples/catalog/oracle.json --out catalog-repro-strict --confirmations 3 --max-runs 250
+node skills/fixture-shrink/scripts/shrink.mjs check catalog-repro-strict/reduced.json --oracle examples/catalog/oracle.json --confirmations 3
+```
 
 You can also write or edit the oracle file directly:
 
@@ -131,9 +138,9 @@ The oracle is your own program and runs with your permissions. Prefer a local, r
 
 ## How acceptance works
 
-The original bytes must match twice, using a copy at the candidate path. Their normalized JSON representation must also match twice. Every accepted candidate must match twice, and two further runs verify the final result before `reduced.json` is written. A timeout, failure to start the command, or output overflow is never treated as an interesting failure.
+The original bytes, normalized JSON, accepted candidates, and final result each need two matches by default. `--confirmations` sets the required count for each of those checks. FixtureShrink writes `reduced.json` after the final check passes. A timeout, failure to start the command, or output overflow is never treated as an interesting failure.
 
-The run cap includes these checks. At the minimum of six runs, there is room for baselines and final verification only. A run can exhaust its budget and still return a verified partial reduction; inspect `report.md` for the outcome.
+The run cap includes these checks. With three confirmations, the two baselines and final verification need nine runs. A candidate may need three more. A run can exhaust its budget and still return a verified partial reduction. The report shows the outcome and the required confirmation count.
 
 ## Scope and limits
 
