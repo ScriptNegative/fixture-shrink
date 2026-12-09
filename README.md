@@ -71,6 +71,8 @@ In the recorded local runs, the 4,007-byte input became **2,760 bytes with struc
 - **Keep required values.** Pin JSON pointers such as `/schemaVersion`.
 - **Shorten payload text when useful.** Enable `--shrink-strings`; string values stay unchanged by default.
 - **Save compact JSON.** Pass `--compact` to verify and save single-line fixtures with a trailing newline.
+- **Reduce one part of a fixture.** Pass `--focus /events` to reduce the events while keeping the surrounding batch data.
+- **Reuse checkers that read standard input.** Use `init --stdin` and require several literal markers when one message covers multiple outcomes.
 - **Bound repeated work.** Limit oracle invocation attempts, per-run time, and captured output.
 - **Review the evidence.** Baselines, accepted reductions, and final replays are recorded locally.
 
@@ -105,6 +107,21 @@ fixture-shrink check response-repro/reduced.json --oracle oracle.json
 
 `init` defaults to exit code `1` and `stderr`. Use `--exit-code` and `--stream stdout` to match your checker. `check` verifies the raw bytes twice by default and prints the observed exit code and output previews. Pass `--cwd` to `check` and `reduce` when the checker expects a different project directory.
 
+### Standard input and focused reduction
+
+The batch example reads JSON from standard input. It exits with code `0` and reports a duplicate event and its region. The oracle requires both messages and rejects validation output. From a source checkout, run:
+
+```sh
+node skills/fixture-shrink/scripts/shrink.mjs reduce examples/stdin/input.json --oracle examples/stdin/oracle.json --out batch-repro --focus /events --compact
+node skills/fixture-shrink/scripts/shrink.mjs check batch-repro/reduced.json --oracle examples/stdin/oracle.json
+```
+
+The result keeps the batch metadata and retains the two EU events needed to reproduce the duplicate. Use `--focus` multiple times to allow reductions in several subtrees. Use `--preserve` when creating an oracle to protect a specific value inside those subtrees.
+
+To configure a checker like this yourself, pass `init --stdin --stream stdout --exit-code 0`, repeat `--signature` for each required fragment, and add `--exclude` for each forbidden fragment. The command after `--` receives the JSON on standard input.
+
+### Multiple confirmations
+
 For an intermittent failure, require three consecutive matches with `--confirmations 3`. From a source checkout, try this with the catalog example:
 
 ```sh
@@ -128,7 +145,7 @@ You can also write or edit the oracle file directly:
 }
 ```
 
-Exactly one command argument is the standalone `{input}` placeholder. Commands use an argument array and run without a shell. Run from the directory expected by your command; choose a new output directory for every reduction.
+File-based checkers use one standalone `{input}` argument. Standard-input checkers use `"input_mode": "stdin"` and receive the file bytes on standard input. Commands use an argument array and run without a shell. Run from the directory expected by your command and choose a new output directory for each reduction.
 
 ```sh
 node skills/fixture-shrink/scripts/shrink.mjs fixtures/failing-response.json --oracle oracle.json --out response-repro --max-runs 80

@@ -39,13 +39,36 @@ test('normalization preserves literal argv and signatures, supplies bounded defa
 test('invalid schemas, missing or embedded placeholders, ambiguous expectations, and unbounded limits are rejected', () => {
   const good = config([process.execPath, 'oracle.mjs', '{input}']);
   for (const value of [null, [], {}, {...good, unknown: true}, {...good, command: []}, {...good, command: [' ']}, {...good, command: ['{input}', 'other']}, {...good, command: [process.execPath, 'oracle.mjs']}, {...good, command: [process.execPath, '{input}', '{input}']}, {...good, command: [process.execPath, '--file={input}']}, {...good, command: [process.execPath, '{input}', 'prefix{input}']}, {...good, command: [process.execPath, 5, '{input}']}]) assert.throws(() => validateOracle(value));
-  for (const exit_code of [0, -1, 256, 1.5, '7', null]) assert.throws(() => validateOracle({...good, expect: {...good.expect, exit_code}}));
+  for (const exit_code of [-1, 256, 1.5, '7', null]) assert.throws(() => validateOracle({...good, expect: {...good.expect, exit_code}}));
   for (const stream of ['both', '', null]) assert.throws(() => validateOracle({...good, expect: {...good.expect, stream}}));
   for (const includes of ['', ' ', null, 5]) assert.throws(() => validateOracle({...good, expect: {...good.expect, includes}}));
   for (const expect of [{exit_code: 7, stream: 'stderr'}, {...good.expect, extra: true}]) assert.throws(() => validateOracle({...good, expect}));
   for (const timeout_ms of [0, 49, 60001, Infinity, '3000']) assert.throws(() => validateOracle({...good, timeout_ms}));
   for (const max_output_bytes of [0, 1023, 1048577, 1024.5]) assert.throws(() => validateOracle({...good, max_output_bytes}));
   for (const preserve of [null, ['/invalid~2'], ['no-leading-slash'], [7]]) assert.throws(() => validateOracle({...good, preserve}));
+});
+
+test('stdin accepts an explicit zero exit code and requires all literal markers', async () => {
+  await fixture(async ({directory,input,script}) => {
+    const bytes = Buffer.concat([Buffer.from([0xef,0xbb,0xbf]), Buffer.from('{"text":"\u{1f642}"}\r\n')]);
+    await writeFile(input, bytes);
+    const command = (await script(`import {readFileSync} from 'node:fs';
+console.log('reproduced ' + readFileSync(0).toString('hex'));`)).slice(0, -1);
+    const expect = {exit_code:0,stream:'stdout',includes:['reproduced',bytes.toString('hex')],excludes:['warning','unrelated']};
+    const settings = {command,input_mode:'stdin',expect};
+    const run = await runOracle(settings,path.basename(input),{cwd:directory});
+    assert.equal(run.verdict,'interesting',run.error);
+    assert.equal(run.exit_code,0);
+    const absent = await runOracle({...settings,expect:{...expect,includes:['reproduced','missing']}},input);
+    assert.equal(absent.verdict,'uninteresting');
+    const excluded = await runOracle({...settings,expect:{...expect,excludes:['warning','reproduced']}},input);
+    assert.equal(excluded.verdict,'uninteresting');
+    const missing = await runOracle(settings,path.join(directory,'absent.json'));
+    assert.equal(missing.verdict,'unresolved');
+    assert.match(missing.error,/Could not run oracle/);
+    assert.throws(()=>validateOracle({...settings,command:[...command,'{input}']}),/stdin commands/);
+    assert.throws(()=>validateOracle({...settings,expect:{...expect,excludes:[]}}),/expect.excludes/);
+  });
 });
 
 test('only an exact failure exit code and literal signature in the chosen stream are interesting', async () => {

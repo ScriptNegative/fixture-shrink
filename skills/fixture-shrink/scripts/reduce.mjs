@@ -61,19 +61,18 @@ function clone(value) {
   return value;
 }
 
-function parsePointer(value) {
-  if (typeof value !== 'string' || (value !== '' && !value.startsWith('/'))) fail('preserve entries must be RFC 6901 JSON pointers');
+function parsePointer(value, label) {
+  if (typeof value !== 'string' || (value !== '' && !value.startsWith('/'))) fail(`${label} entries must be RFC 6901 JSON pointers`);
   if (/~(?:[^01]|$)/.test(value)) fail(`Invalid JSON pointer escape: ${value}`);
   return value === '' ? [] : value.slice(1).split('/').map(token => token.replaceAll('~1', '/').replaceAll('~0', '~'));
 }
 
-function resolve(value, tokens, strict = false) {
+function resolve(value, tokens, label) {
   let current = value;
   for (const token of tokens) {
     if (current === null || typeof current !== 'object') return {found: false};
     if (Array.isArray(current) && !arrayIndex.test(token)) {
-      if (strict) fail(`Noncanonical array index in preserve pointer: ${token}`);
-      return {found: false};
+      fail(`Noncanonical array index in ${label} pointer: ${token}`);
     }
     if (!own(current, token)) return {found: false};
     current = current[token];
@@ -81,15 +80,25 @@ function resolve(value, tokens, strict = false) {
   return {found: true, value: current};
 }
 
+function selectedPaths(input, paths, label) {
+  if (!Array.isArray(paths)) fail(`${label} must be an array of JSON pointers`);
+  return Array.from(paths, item => {
+    const tokens = parsePointer(item, label);
+    const original = resolve(input, tokens, label);
+    if (!original.found) fail(`${label} pointer does not resolve: ${item}`);
+    return {tokens, original: original.value};
+  });
+}
+
 export function validatePreserve(input, preserve = []) {
   validateJSON(input);
-  if (!Array.isArray(preserve)) fail('preserve must be an array of JSON pointers');
-  return Array.from(preserve, item => {
-    const tokens = parsePointer(item);
-    const original = resolve(input, tokens, true);
-    if (!original.found) fail(`Preserve pointer does not resolve: ${item}`);
-    return {tokens, json: JSON.stringify(original.value)};
+  return selectedPaths(input, preserve, 'preserve').map(({tokens, original}) => {
+    return {tokens, json: JSON.stringify(original)};
   });
+}
+
+export function validateFocus(input, focus = []) {
+  return selectedPaths(input, focus, 'focus').map(({tokens}) => tokens);
 }
 
 function replacing(root, tokens, replacement) {
@@ -174,8 +183,17 @@ function* arrayDeletionSpans(array, guards) {
   }
 }
 
-function* transformations(root, node, tokens, shrinkStrings, guard) {
+function* transformations(root, node, tokens, shrinkStrings, guard, focus) {
   if (guard && !guard.children) return;
+  if (focus?.children) {
+    // Ancestors are traversed without editing them, so focused array indexes stay put.
+    for (const key of Object.keys(node)) {
+      if (focus.children.has(key)) {
+        yield* transformations(root, node[key], [...tokens, key], shrinkStrings, guard?.children.get(key), focus.children.get(key));
+      }
+    }
+    return;
+  }
   if (typeof node === 'string') {
     if (!shrinkStrings) return;
     const characters = Array.from(node);
@@ -218,12 +236,14 @@ function* transformations(root, node, tokens, shrinkStrings, guard) {
 
 export async function minimize(input, options = {}) {
   if (!plain(options)) fail('options must be an object');
-  for (const key of Object.keys(options)) if (!['test', 'maxCandidates', 'preserve', 'shrinkStrings'].includes(key)) fail(`Unknown reducer option: ${key}`);
-  const {test, maxCandidates = 100, preserve = [], shrinkStrings = false} = options;
+  for (const key of Object.keys(options)) if (!['test', 'maxCandidates', 'preserve', 'shrinkStrings', 'focus'].includes(key)) fail(`Unknown reducer option: ${key}`);
+  const {test, maxCandidates = 100, preserve = [], shrinkStrings = false, focus = []} = options;
   if (typeof test !== 'function') fail('test must be a callback');
   if (typeof shrinkStrings !== 'boolean') fail('shrinkStrings must be a boolean');
   if (!Number.isSafeInteger(maxCandidates) || maxCandidates < 0) fail('maxCandidates must be a non-negative safe integer');
   const guards = guardTree(validatePreserve(input, preserve));
+  const focusPaths = validateFocus(input, focus);
+  const selected = focusPaths.length ? guardTree(focusPaths.map(tokens => ({tokens}))) : undefined;
   let value = clone(input);
   let candidates_tested = 0;
   let accepted_reductions = 0;
@@ -235,7 +255,7 @@ export async function minimize(input, options = {}) {
   while (true) {
     const currentBytes = bytes(value);
     let accepted = false;
-    for (const candidate of transformations(value, value, [], shrinkStrings, guards)) {
+    for (const candidate of transformations(value, value, [], shrinkStrings, guards, selected)) {
       const json = JSON.stringify(candidate.value);
       if (Buffer.byteLength(json, 'utf8') >= currentBytes) continue;
       const fingerprint = createHash('sha256').update(json).digest('hex');

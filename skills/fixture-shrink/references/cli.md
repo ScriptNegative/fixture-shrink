@@ -7,14 +7,14 @@ Use this reference when executing or adapting the bundled helper. It requires No
 Run `fixture-shrink` if you installed the npm archive. From an extracted skill, replace `fixture-shrink` in these examples with `node <skill-directory>/scripts/shrink.mjs`.
 
 ```text
-fixture-shrink init --signature <text> [--out oracle.json] [--stream stderr|stdout] [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
+fixture-shrink init --signature <text> ... [--exclude <text> ...] [--out oracle.json] [--stream stderr|stdout] [--exit-code N] [--preserve <pointer> ...] [--stdin] -- <executable> [args ...]
 fixture-shrink check <input.json> --oracle <oracle.json> [--cwd <directory>] [--confirmations N]
-fixture-shrink reduce <input.json> --oracle <oracle.json> --out <new-directory> [--cwd <directory>] [--max-runs N] [--confirmations N] [--shrink-strings] [--compact]
+fixture-shrink reduce <input.json> --oracle <oracle.json> --out <new-directory> [--cwd <directory>] [--max-runs N] [--confirmations N] [--focus <pointer> ...] [--shrink-strings] [--compact]
 fixture-shrink --help
 fixture-shrink --version
 ```
 
-`init` writes a new oracle file using the literal arguments after `--`. It defaults to exit code `1` and `stderr`. Use `--preserve` once per JSON pointer. It never replaces an existing oracle. Edit the JSON to configure invocation time and output limits.
+`init` writes a new oracle file using the literal arguments after `--`. It defaults to exit code `1` and `stderr`. Repeat `--signature` for all required fragments, `--exclude` for forbidden fragments, and `--preserve` for JSON pointers. Use a standalone `{input}` argument for file checkers or pass `--stdin` for checkers that read standard input. Choose a new oracle filename. Edit the JSON to configure invocation time and output limits.
 
 `check` runs an exact copy of the input bytes in a temporary directory. It exits `0` after all required matches or `2` if a check fails or the source changes, and emits JSON evidence with bounded output previews. It supports fixtures up to 32 MiB to accommodate formatted output from `reduce`. The supplied oracle must be trusted and read-only.
 
@@ -27,6 +27,8 @@ fixture-shrink --version
 `--compact` writes candidate and result fixtures as single-line JSON followed by a newline. The normalized baseline and final replays use that same format. The default uses two-space indentation. `report.json` and `report.md` keep their readable formatting.
 
 `--confirmations N` requires 2–10 consecutive matches per check and defaults to 2. A mismatch stops that check as soon as it occurs. For `reduce`, the run cap must cover `3 × N` for the two baselines and the final check. The tool starts another candidate only when it can afford up to `N` attempts for that candidate and still reserve `N` for the final check.
+
+`--focus <pointer>` limits candidate edits to the selected JSON subtree. Repeat it to select several subtrees. Ancestors stay in place, including the surrounding array positions. Focus selects where edits are allowed. Preserve pointers protect exact values even within a focused subtree. Overlapping selections allow edits throughout the outermost selected subtree. An empty pointer selects the root. All focus pointers must resolve in the original fixture.
 
 Reduction input must be a UTF-8 JSON file no larger than 1 MiB. The oracle configuration must be no larger than 64 KiB. A leading UTF-8 BOM is accepted. Invalid UTF-8 is rejected.
 
@@ -52,15 +54,17 @@ Unknown fields are rejected. The configuration describes:
 
 | Field | Meaning |
 | --- | --- |
-| `command` | Nonempty argument array, executed directly without a shell. Exactly one argument must be the standalone string `{input}`. |
-| `expect.exit_code` | Exact nonzero exit code the target failure produces, from 1 to 255. |
+| `command` | Nonempty argument array, executed directly without a shell. File mode requires one standalone `{input}` argument. Standard-input mode takes ordinary arguments. |
+| `input_mode` | `file` by default, or `stdin` to pass the exact candidate bytes on standard input. |
+| `expect.exit_code` | Exact exit code from 0 to 255. For a checker that exits `0`, use distinctive output to identify the target condition. |
 | `expect.stream` | `stdout` or `stderr`; only the selected stream is matched. |
-| `expect.includes` | A nonempty, case-sensitive substring identifying the intended failure. |
+| `expect.includes` | A nonempty, case-sensitive literal substring or an array of required substrings. Every listed substring must appear. |
+| `expect.excludes` | Optional literal substring or array. Any occurrence of a listed substring rejects the match. The same selected stream is used. |
 | `timeout_ms` | Maximum time per invocation, from 50 to 60000 milliseconds; defaults to 3000. An invocation that times out cannot be accepted. |
 | `max_output_bytes` | Combined stdout and stderr limit, from 1024 to 1048576 bytes; defaults to 65536. Overflow cannot be accepted. |
 | `preserve` | JSON pointers that must exist initially and retain their original values in every candidate; defaults to `[]`. |
 
-The placeholder becomes the current candidate's path inside the output directory, including for the original-byte baseline. Your command must accept an arbitrary input path; filename-sensitive behavior or loading sibling files may require a wrapper. Shell operators, redirections, wildcards, `$VARIABLE`, and command substitution have no shell meaning here. Put test logic in an existing executable or a small wrapper instead. The wrapper should return a distinctive signature only after it observes the intended condition.
+In file mode, the placeholder becomes the current candidate's path, including for the original-byte baseline. Your command must accept an arbitrary input path. In standard-input mode, the checker reads the candidate bytes until EOF. Shell operators, redirections, wildcards, `$VARIABLE`, and command substitution have no shell meaning in the argument array. Use an existing executable or a wrapper that prints a distinctive signature when it observes the intended condition.
 
 Each invocation receives a fresh, exclusively created candidate file. The helper rejects modifications or file replacements and removes that exact temporary path after the run. Both output streams must be valid UTF-8; malformed output is unresolved. On timeout or overflow, cleanup requests termination of the owned process group on POSIX or its process tree on Windows, with bounded pipe cleanup. Escaped descendants may remain; this does not isolate the oracle.
 
@@ -93,9 +97,9 @@ Reports and the stdout summary record absolute local paths, including the source
 
 ## In-memory and file APIs
 
-`reduce.mjs` exports `minimize(input, {test, maxCandidates, preserve, shrinkStrings: false})`. Its asynchronous `test(candidate, metadata)` returns `interesting`, `uninteresting`, `unresolved`, or `stop`. `maxCandidates` counts callback invocations rather than process runs; the CLI separately enforces the complete process budget. Inputs and callback candidates do not alias the reducer's internal accepted state.
+`reduce.mjs` exports `minimize(input, {test, maxCandidates, preserve, shrinkStrings: false, focus: []})`. Its asynchronous `test(candidate, metadata)` returns `interesting`, `uninteresting`, `unresolved`, or `stop`. `maxCandidates` counts callback invocations. The CLI separately enforces the complete process budget. Inputs and callback candidates do not alias the reducer's internal accepted state.
 
-`shrink.mjs` exports `shrinkFile(inputPath, oraclePath, outputPath, {maxRuns: 80, cwd: process.cwd(), shrinkStrings: false, compact: false, confirmations: 2})`. `shrinkStrings` and `compact` accept boolean values. Both fixture formats run the baseline, candidate confirmation, final replay, source preservation, and output-integrity checks.
+`shrink.mjs` exports `shrinkFile(inputPath, oraclePath, outputPath, {maxRuns: 80, cwd: process.cwd(), shrinkStrings: false, compact: false, confirmations: 2, focus: []})`. `shrinkStrings` and `compact` accept boolean values. Both fixture formats run the baseline, candidate confirmation, final replay, source preservation, and output-integrity checks. Focused paths appear in `reduction_options.focus` in the report.
 
 | Exit | Meaning |
 | --- | --- |

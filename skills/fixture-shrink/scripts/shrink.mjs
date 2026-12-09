@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-import {validatePreserve, minimize} from './reduce.mjs';
+import {validateFocus, validatePreserve, minimize} from './reduce.mjs';
 import {validateOracle, runOracle} from './oracle.mjs';
 
 const fail = message => { throw new Error(message); };
@@ -90,6 +90,10 @@ async function checkFile(inputPath, oraclePath, cwd, confirmations) {
 
 function markdown(report) {
   const search = report.reduction;
+  const {focus} = report.reduction_options;
+  const replay = report.oracle.input_mode === 'stdin'
+    ? 'Send the result file to the command on standard input. Run from the recorded working directory.'
+    : 'Replace the standalone {input} argument with the result file. Run from the recorded working directory.';
   const searchLines = search ? [
     `Candidate search: ${search.candidates_tested} tested, ${search.accepted_reductions} accepted.`,
     search.reason === 'budget_exhausted' ? 'Search stopped to reserve final replays.' : 'No further deletion accepted.'
@@ -101,12 +105,12 @@ function markdown(report) {
     `Original: ${report.source.bytes} bytes. Normalized: ${report.normalization.bytes} bytes.`,
     `Result: ${report.result ? `${report.result.bytes} bytes in ${report.result.path}` : 'no accepted result'}.`, '',
     `Output format: **${report.normalization.output_format}**.`, '',
+    ...(focus?.length ? ['Focused paths (JSON Pointer):', '', '```json', JSON.stringify(focus), '```', ''] : []),
     `String-value reduction: ${report.reduction_options.shrink_strings ? 'enabled (Unicode code points)' : 'disabled (structure only)'}.`, '',
     'The matcher identifies an observed failure signature; it does not establish the same root cause or a global minimum.', '',
     '## Replay command', '', 'Arguments (no shell):', '', '```json', JSON.stringify(report.oracle.command), '```', '',
-    'Replace the standalone {input} argument with the result file. Run from the recorded working directory, using the same program and environment.', '',
-    '## Evidence', '', `Required exit code: ${report.oracle.expect.exit_code}. Required stream: ${report.oracle.expect.stream}.`, '',
-    'Literal signature:', '', '```text', report.oracle.expect.includes, '```', '',
+    replay, '',
+    '## Evidence', '', 'Expected exit code and literal output:', '', '```json', serialize(report.oracle.expect).trimEnd(), '```', '',
     'See report.json for the exact matcher, protected pointers, hashes, ordered run observations, and reduction trace. Output previews are bounded; classification uses the complete captured output within the configured byte limit.', '',
     'Review the fixture and report before sharing. No secret removal, process isolation, environment snapshot, or application source-drift verification is performed.'];
   if (report.note) lines.splice(4,0,report.note,'');
@@ -114,7 +118,7 @@ function markdown(report) {
 }
 
 export async function shrinkFile(inputPath, oraclePath, outputPath, {
-  maxRuns=80, cwd=process.cwd(), shrinkStrings=false, compact=false, confirmations=defaultConfirmations
+  maxRuns=80, cwd=process.cwd(), shrinkStrings=false, compact=false, confirmations=defaultConfirmations, focus=[]
 }={}) {
   if (!Number.isSafeInteger(maxRuns) || maxRuns < 6 || maxRuns > 10000) fail('max-runs must be an integer from 6 to 10000');
   validateConfirmations(confirmations);
@@ -131,6 +135,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {
   const oracle = await readOracle(oraclePath);
   // Validate protected paths before executing the user's command or creating output.
   validatePreserve(value,oracle.preserve);
+  validateFocus(value,focus);
   const serializeFixture = value => serialize(value, compact ? 0 : 2);
   const normalized = serializeFixture(value);
   try {
@@ -144,7 +149,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {
     status:'in_progress',verified:false,
     source:{path:sourcePath,sha256:originalHash,bytes:source.length},
     oracle:{...oracle,cwd:workingDirectory},limits:{max_runs:maxRuns,confirmations},
-    reduction_options:{shrink_strings:shrinkStrings},
+    reduction_options:{shrink_strings:shrinkStrings,...(focus.length ? {focus:[...new Set(focus)]} : {})},
     normalization:{json_parse_stringify:true,output_format:compact?'compact':'pretty',bytes:Buffer.byteLength(normalized),sha256:hash(normalized),note:'Whitespace, number spelling, object-key ordering, and duplicate-key representation are normalized by JavaScript JSON parsing/serialization.'},
     runs:[],reduction:null,result:null,final_confirmations:0
   };
@@ -184,7 +189,7 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {
       }
     }
     const reduction=await minimize(value,{
-      maxCandidates:maxRuns<baselineAndFinalRuns+confirmations?0:maxRuns,preserve:oracle.preserve,shrinkStrings,
+      maxCandidates:maxRuns<baselineAndFinalRuns+confirmations?0:maxRuns,preserve:oracle.preserve,shrinkStrings,focus,
       test:async (candidate, metadata) => {
         // Reserve a full set of final replays and enough runs to confirm this candidate.
         if (report.runs.length + 2 * confirmations > maxRuns) return 'stop';
@@ -222,14 +227,17 @@ export async function shrinkFile(inputPath, oraclePath, outputPath, {
 
 const usage = `Usage: fixture-shrink <command>
 
-  init --signature <text> [--out oracle.json] [--stream stderr|stdout]
-       [--exit-code N] [--preserve <pointer> ...] -- <executable> <arg> ... '{input}'
+  init --signature <text> ... [--exclude <text> ...] [--out oracle.json]
+       [--stream stderr|stdout] [--exit-code N] [--preserve <pointer> ...]
+       [--stdin] -- <executable> [args ...]
   check <input.json> --oracle <oracle.json> [--cwd <directory>] [--confirmations N]
   reduce <input.json> --oracle <oracle.json> --out <new-directory>
-       [--cwd <directory>] [--max-runs N] [--confirmations N] [--shrink-strings] [--compact]
+       [--cwd <directory>] [--max-runs N] [--confirmations N] [--focus <pointer> ...]
+       [--shrink-strings] [--compact]
 
 Use init to save your checker and expected failure, check to verify a fixture,
 and reduce to keep verified deletions. Confirmations default to 2 (range: 2–10).
+Put a standalone '{input}' in the checker arguments unless you use --stdin.
 You can omit reduce for the original syntax.
 Use --version to show the installed version.`;
 
@@ -257,11 +265,12 @@ function flags(args, schema) {
 
 function decimal(value, fallback, label) {
   if (value === undefined) return fallback;
-  if (!/^[1-9]\d*$/.test(value)) fail(`${label} must be a positive decimal integer.`);
+  if (!/^(?:0|[1-9]\d*)$/.test(value)) fail(`${label} must be a non-negative decimal integer.`);
   return Number(value);
 }
 
 const print = value => process.stdout.write(serialize(value));
+const oneOrMany = values => values.length === 1 ? values[0] : values;
 
 async function main(args) {
   if (args.length === 1 && args[0] === '--version') {
@@ -277,12 +286,15 @@ async function main(args) {
     const separator = args.indexOf('--');
     if (separator < 0) fail('Place -- before the checker command. See --help.');
     const options = flags(args.slice(1, separator), {
-      '--out':'value', '--signature':'value', '--stream':'value', '--exit-code':'value', '--preserve':'repeat'
+      '--out':'value', '--signature':'repeat', '--exclude':'repeat', '--stream':'value', '--exit-code':'value',
+      '--preserve':'repeat', '--stdin':'boolean'
     });
     if (!options['--signature']) fail('init requires --signature.');
+    const expect = {includes:oneOrMany(options['--signature']), stream:options['--stream'] ?? 'stderr', exit_code:decimal(options['--exit-code'], 1, '--exit-code')};
+    if (options['--exclude']) expect.excludes = oneOrMany(options['--exclude']);
     const oracle = validateOracle({
       command:args.slice(separator + 1), preserve:options['--preserve'],
-      expect:{includes:options['--signature'], stream:options['--stream'] ?? 'stderr', exit_code:decimal(options['--exit-code'], 1, '--exit-code')}
+      input_mode:options['--stdin'] ? 'stdin' : 'file', expect
     });
     const output = path.resolve(options['--out'] ?? 'oracle.json');
     await writeFile(output, serialize(oracle), {flag:'wx', mode:0o600});
@@ -294,7 +306,7 @@ async function main(args) {
   const [input, ...rest] = (checking || args[0] === 'reduce') ? args.slice(1) : args;
   if (!input || input.startsWith('--')) fail(usage);
   const common = {'--oracle':'value', '--cwd':'value', '--confirmations':'value'};
-  const options = flags(rest, checking ? common : {...common, '--out':'value', '--max-runs':'value', '--shrink-strings':'boolean', '--compact':'boolean'});
+  const options = flags(rest, checking ? common : {...common, '--out':'value', '--max-runs':'value', '--focus':'repeat', '--shrink-strings':'boolean', '--compact':'boolean'});
   if (!options['--oracle']) fail('--oracle is required. See --help.');
   const cwd = path.resolve(options['--cwd'] ?? process.cwd());
   const confirmations = decimal(options['--confirmations'], defaultConfirmations, '--confirmations');
@@ -308,7 +320,7 @@ async function main(args) {
   const output = path.resolve(options['--out']);
   const maxRuns = decimal(options['--max-runs'], 80, '--max-runs');
   const report = await shrinkFile(input, options['--oracle'], output, {
-    maxRuns, cwd, confirmations, shrinkStrings:options['--shrink-strings'] === true, compact:options['--compact'] === true
+    maxRuns, cwd, confirmations, focus:options['--focus'], shrinkStrings:options['--shrink-strings'] === true, compact:options['--compact'] === true
   });
   print({status:report.status, verified:report.verified, original_bytes:report.source.bytes, normalized_bytes:report.normalization.bytes,
     result_bytes:report.result?.bytes ?? null, oracle_runs:report.runs.length, max_runs:maxRuns,

@@ -5,6 +5,28 @@ import {validateJSON, validatePreserve, minimize} from '../skills/fixture-shrink
 const retain = condition => async candidate => condition(candidate) ? 'interesting' : 'uninteresting';
 const size = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
 
+test('focus keeps array positions and outer data intact while respecting preserve and string mode', async () => {
+  const input = JSON.parse('{"meta":{"region":"EU","unused":true},"a/b":["before",{"keep":7,"noise":true},"after"],"~tag":"label"}');
+  const settings = {focus:['/a~1b/1','/~0tag','/a~1b/1/noise'],preserve:['/a~1b/1/keep'],shrinkStrings:true,test:retain(()=>true)};
+  const result = await minimize(input,settings);
+  assert.deepEqual(result.value,{meta:{region:'EU',unused:true},'a/b':['before',{keep:7},'after'],'~tag':''});
+  assert.ok(result.trace.every(({path})=>path==='/a~1b/1'||path==='/~0tag'));
+  assert.deepEqual(await minimize(input,settings),result);
+});
+
+test('focus validates missing and noncanonical pointers and honors protected or scalar selections', async () => {
+  const input = {items:[{id:1,noise:2}],limit:3};
+  const test = () => { throw new Error('an unreachable candidate was tested'); };
+  for (const focus of [null,'/missing',['/missing'],['/items/01'],['/items/~2']]) {
+    await assert.rejects(minimize(input,{focus,test}),/focus|pointer/i);
+  }
+  const result = await minimize(input,{focus:['/items/0','/limit'],preserve:['/items'],test});
+  assert.deepEqual(result.value,input);
+  assert.equal(result.reason,'fixed_point');
+  const root = await minimize(input,{focus:['','/items'],test:retain(()=>true)});
+  assert.deepEqual(root.value,{});
+});
+
 test('valid JSON primitives, nested structures, safe numbers and special object keys validate', () => {
   for (const value of [null, true, false, '', '😀', 0, -0, 1.5, Number.MAX_SAFE_INTEGER, [], {}, {a:[null,{b:'value'}]}]) {
     assert.equal(validateJSON(value),value);

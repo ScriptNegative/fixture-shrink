@@ -1,0 +1,11 @@
+{
+  "command": ["node", "examples/stdin/check.mjs"],
+  "input_mode": "stdin",
+  "expect": {
+    "exit_code": 0,
+    "stream": "stdout",
+    "includes": ["REPRO: duplicate-event", "REGION: EU"],
+    "excludes": ["VALIDATION:"]
+  },
+  "preserve": ["/schemaVersion"]
+}

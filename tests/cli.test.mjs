@@ -9,12 +9,50 @@ import {spawnSync} from 'node:child_process';
 import {shrinkFile} from '../skills/fixture-shrink/scripts/shrink.mjs';
 
 const cli=fileURLToPath(new URL('../skills/fixture-shrink/scripts/shrink.mjs',import.meta.url));
+const stdinExample=fileURLToPath(new URL('../examples/stdin/',import.meta.url));
 const checker=`import{readFileSync}from'node:fs';
 try{
  const d=JSON.parse(readFileSync(process.argv[2],'utf8'));
  if(d.schemaVersion!==1||!Array.isArray(d.items)||d.items.some(x=>!x||typeof x.key!=='string'||!x.key)){console.error('VALIDATION: missing fields');process.exit(1)}
  if(new Set(d.items.map(x=>x.key)).size>new Set(d.items.map(x=>x.key.trim().toLowerCase())).size){console.error('REPRO: collision');process.exit(1)}
 }catch(e){console.error('VALIDATION: '+e.message);process.exit(1)}`;
+
+test('stdin init, focused reduction, and replay compose with compact output and three confirmations',async()=>{
+  await fixture(async({directory,oraclePath,out})=>{
+    const input = path.join(stdinExample,'input.json');
+    const oracle = path.join(directory,'stdin oracle.json');
+    const run = (...args) => spawnSync(process.execPath,[cli,...args],{encoding:'utf8'});
+    const created = run('init','--out',oracle,'--stdin','--stream','stdout','--exit-code','0',
+      '--signature','REPRO: duplicate-event','--signature','REGION: EU','--exclude','VALIDATION:',
+      '--preserve','/schemaVersion','--',process.execPath,path.join(stdinExample,'check.mjs'));
+    assert.equal(created.status,0,created.stderr);
+    const config = JSON.parse(await readFile(oracle,'utf8'));
+    assert.equal(config.input_mode,'stdin');
+    assert.deepEqual(config.expect.includes,['REPRO: duplicate-event','REGION: EU']);
+    const missing = run('reduce',input,'--oracle',oracle,'--out',out,'--focus','/missing');
+    assert.equal(missing.status,1);
+    assert.match(missing.stderr,/focus pointer does not resolve/);
+    await assert.rejects(access(out));
+
+    const reduced = run('reduce',input,'--oracle',oracle,'--out',out,'--focus','/events','--compact','--confirmations','3');
+    assert.equal(reduced.status,0,reduced.stderr);
+    const output = path.join(out,'reduced.json');
+    const original = JSON.parse(await readFile(input,'utf8'));
+    const bytes = await readFile(output,'utf8');
+    const result = JSON.parse(bytes);
+    assert.equal(bytes,`${JSON.stringify(result)}\n`);
+    assert.deepEqual(result,{...original,events:[{id:'Ticket-17',region:'EU'},{id:' TICKET-17 ',region:'EU'}]});
+    const report = JSON.parse(await readFile(path.join(out,'report.json'),'utf8'));
+    assert.deepEqual(report.reduction_options.focus,['/events']);
+    assert.ok(report.reduction.trace.every(({path})=>path==='/events'||path.startsWith('/events/')));
+    const checked = run('check',output,'--oracle',oracle,'--confirmations','3');
+    assert.equal(checked.status,0,checked.stderr);
+    const evidence = JSON.parse(checked.stdout);
+    assert.equal(evidence.verified,true);
+    assert.deepEqual(evidence.runs.map(o=>o.exit_code),[0,0,0]);
+    assert.equal(JSON.parse(await readFile(oraclePath,'utf8')).expect.exit_code,1);
+  });
+});
 
 async function fixture(run) {
   const parent=path.resolve(tmpdir());

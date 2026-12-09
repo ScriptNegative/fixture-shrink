@@ -1,4 +1,5 @@
 import {spawn} from 'node:child_process';
+import {open} from 'node:fs/promises';
 import path from 'node:path';
 import {performance} from 'node:perf_hooks';
 
@@ -17,25 +18,39 @@ function integer(value, minimum, maximum, label) {
   return value;
 }
 
+function literals(value, label) {
+  if (nonblank(value)) return value;
+  if (!Array.isArray(value) || !value.length || !Array.from(value).every(nonblank)) {
+    fail(`${label} must be a non-blank literal string or a non-empty array of them`);
+  }
+  return [...new Set(value)];
+}
+
 export function validateOracle(config) {
-  fields(config, ['command', 'expect', 'timeout_ms', 'max_output_bytes', 'preserve'], ['command', 'expect'], 'oracle');
-  if (!Array.isArray(config.command) || !config.command.length || config.command.some(argument => !nonblank(argument))) {
+  fields(config, ['command', 'expect', 'timeout_ms', 'max_output_bytes', 'preserve', 'input_mode'], ['command', 'expect'], 'oracle');
+  if (!Array.isArray(config.command) || !config.command.length || !Array.from(config.command).every(nonblank)) {
     fail('command must be a non-empty array of non-blank strings');
   }
-  if (config.command[0] === '{input}' || config.command.filter(argument => argument === '{input}').length !== 1 || config.command.some(argument => argument.includes('{input}') && argument !== '{input}')) {
+  const input_mode = config.input_mode === undefined ? 'file' : config.input_mode;
+  if (!['file', 'stdin'].includes(input_mode)) fail('input_mode must be file or stdin');
+  const placeholders = config.command.filter(argument => argument.includes('{input}'));
+  if (input_mode === 'stdin' && placeholders.length) fail('stdin commands cannot contain {input}');
+  if (input_mode === 'file' && (config.command[0] === '{input}' || placeholders.length !== 1 || placeholders[0] !== '{input}')) {
     fail('command requires exactly one standalone {input} argument, after the executable');
   }
-  fields(config.expect, ['exit_code', 'stream', 'includes'], ['exit_code', 'stream', 'includes'], 'expect');
-  const exit_code = integer(config.expect.exit_code, 1, 255, 'expect.exit_code');
+  fields(config.expect, ['exit_code', 'stream', 'includes', 'excludes'], ['exit_code', 'stream', 'includes'], 'expect');
+  const exit_code = integer(config.expect.exit_code, 0, 255, 'expect.exit_code');
   if (!['stdout', 'stderr'].includes(config.expect.stream)) fail('expect.stream must be stdout or stderr');
-  if (!nonblank(config.expect.includes)) fail('expect.includes must be a non-blank literal string');
+  const expect = {exit_code, stream: config.expect.stream, includes: literals(config.expect.includes, 'expect.includes')};
+  if (Object.hasOwn(config.expect, 'excludes')) expect.excludes = literals(config.expect.excludes, 'expect.excludes');
   const timeout_ms = integer(config.timeout_ms === undefined ? 3000 : config.timeout_ms, 50, 60000, 'timeout_ms');
   const max_output_bytes = integer(config.max_output_bytes === undefined ? 65536 : config.max_output_bytes, 1024, 1048576, 'max_output_bytes');
   const preserve = config.preserve === undefined ? [] : config.preserve;
   if (!Array.isArray(preserve) || preserve.some(pointer => typeof pointer !== 'string' || !/^(?:\/(?:[^~]|~[01])*)*$/.test(pointer))) {
     fail('preserve must be an array of RFC 6901 JSON Pointer strings');
   }
-  return {command: [...config.command], expect: {exit_code, stream: config.expect.stream, includes: config.expect.includes}, timeout_ms, max_output_bytes, preserve: [...new Set(preserve)]};
+  return {command: [...config.command], ...(input_mode === 'stdin' ? {input_mode} : {}), expect,
+    timeout_ms, max_output_bytes, preserve: [...new Set(preserve)]};
 }
 
 export async function runOracle(inputConfig, inputPath, {cwd = process.cwd()} = {}) {
@@ -43,6 +58,12 @@ export async function runOracle(inputConfig, inputPath, {cwd = process.cwd()} = 
   if (!nonblank(inputPath)) fail('inputPath must be a non-blank path string');
   if (!nonblank(cwd)) fail('cwd must be a non-blank path string');
   const started = performance.now();
+  let input;
+  let inputError;
+  if (config.input_mode === 'stdin') {
+    try { input = await open(path.resolve(cwd, inputPath), 'r'); }
+    catch (error) { inputError = error; }
+  }
   return new Promise(resolve => {
     const output = {stdout: [], stderr: []};
     let bytes = 0;
@@ -79,8 +100,11 @@ export async function runOracle(inputConfig, inputPath, {cwd = process.cwd()} = 
       if (exit_code === null && !failure) failure = 'Oracle did not complete with an exit code';
       const unresolved = timedOut || outputLimited || failure !== null || actualSignal !== null || exit_code === null;
       const selectedOutput = config.expect.stream === 'stdout' ? stdout : stderr;
+      const matches = exit_code === config.expect.exit_code
+        && [].concat(config.expect.includes).every(fragment => selectedOutput.includes(fragment))
+        && [].concat(config.expect.excludes ?? []).every(fragment => !selectedOutput.includes(fragment));
       resolve({
-        verdict: unresolved ? 'unresolved' : exit_code === config.expect.exit_code && selectedOutput.includes(config.expect.includes) ? 'interesting' : 'uninteresting',
+        verdict: unresolved ? 'unresolved' : matches ? 'interesting' : 'uninteresting',
         exit_code,
         signal: actualSignal,
         timed_out: timedOut,
@@ -139,7 +163,8 @@ export async function runOracle(inputConfig, inputPath, {cwd = process.cwd()} = 
 
     const args = config.command.slice(1).map(argument => argument === '{input}' ? inputPath : argument);
     try {
-      child = spawn(config.command[0], args, {cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe']});
+      if (inputError) throw inputError;
+      child = spawn(config.command[0], args, {cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: [input?.fd ?? 'ignore', 'pipe', 'pipe']});
       timeout = setTimeout(() => { timedOut = true; terminate(); }, config.timeout_ms);
       child.stdout.on('data', chunk => collect('stdout', chunk));
       child.stderr.on('data', chunk => collect('stderr', chunk));
@@ -153,5 +178,5 @@ export async function runOracle(inputConfig, inputPath, {cwd = process.cwd()} = 
       failure = `Could not run oracle: ${error.message}`;
       finish();
     }
-  });
+  }).finally(() => input?.close());
 }
