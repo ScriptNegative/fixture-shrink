@@ -8,16 +8,20 @@ Large fixture, obscure bug, too much irrelevant data. FixtureShrink removes JSON
 
 A portable **Agent Skill** with an optional **zero-dependency Node.js CLI**. No service, API key, or model download is needed by the helper.
 
-**[Downloads](https://github.com/ScriptNegative/fixture-shrink/releases/latest) · [See the recorded run](evals/results.md) · [CLI reference](skills/fixture-shrink/references/cli.md)**
+**[Run the demo](#try-it-in-30-seconds) · [Install the CLI](#install-the-cli) · [See the recorded run](evals/results.md)**
+
+In the bundled demo, a 34-product JSON fixture shrinks from **13,548 to 235 bytes**. The resulting two-product fixture reproduces the same SKU collision in both verification runs.
 
 ## Install the CLI
 
-With Node.js 18 or later, download `fixture-shrink-0.3.0.tgz` from the [release](https://github.com/ScriptNegative/fixture-shrink/releases/tag/v0.3.0) and install it:
+With Node.js 18 or later, install the package directly from the [GitHub release](https://github.com/ScriptNegative/fixture-shrink/releases/tag/v0.3.0):
 
 ```sh
-npm install --global ./fixture-shrink-0.3.0.tgz
+npm install --global https://github.com/ScriptNegative/fixture-shrink/releases/download/v0.3.0/fixture-shrink-0.3.0.tgz
 fixture-shrink --version
 ```
+
+You can also download the `.tgz` from the release and install it from disk.
 
 From a checkout, use `npm install --global .` or run `node skills/fixture-shrink/scripts/shrink.mjs` directly. The skill ZIP contains the standalone Node helper and the agent instructions.
 
