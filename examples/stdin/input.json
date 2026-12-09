@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "metadata": {"batchId": "demo-001", "team": "billing"},
+  "events": [
+    {"id": "first", "region": "US", "debug": true},
+    {"id": "Ticket-17", "region": "EU", "note": "first event"},
+    {"id": "unrelated", "region": "EU", "debug": true},
+    {"id": " TICKET-17 ", "region": "EU", "note": "same normalized identifier"}
+  ]
+}
